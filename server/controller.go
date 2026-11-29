@@ -272,10 +272,10 @@ const patchDownstreamGrace = 2 * time.Second
 // retry queue to begin with — a failed send is logged and gone — so this is
 // the same exposure a moment earlier, and the call itself is stored either
 // way.
-func (controller *Controller) forwardPatchedDownstream(call *Call, delay uint) {
+func (controller *Controller) forwardPatchedDownstream(call *Call, window time.Duration) {
 	forwarded := *call
 
-	time.AfterFunc(time.Duration(delay)*time.Second+patchDownstreamGrace, func() {
+	time.AfterFunc(window+patchDownstreamGrace, func() {
 		if err := controller.Calls.RefreshPatchState(&forwarded, controller.Database); err != nil {
 			controller.Logs.LogEvent(LogLevelError, fmt.Sprintf("controller.forwardpatcheddownstream: %v", err))
 		}
@@ -790,6 +790,45 @@ func (controller *Controller) IngestCall(call *Call) {
 		}
 	}
 
+	// Auto detection: the same radio on two talkgroups of one system at the
+	// same moment is a patch nobody declared. It only answers for talkgroups
+	// no configured patch covers — a declared patch knows its members, its
+	// ranking and its recorders' spread, and wins on both sides of the match.
+	// The first copy to arrive keeps the call; there is no ranking to promote
+	// by. See GetAutoPatchDuplicate.
+	autoPatchable := false
+
+	if !patched && controller.Options.AutoDetectPatches {
+		if source, ok := callIdAsUint(call.Source); ok && source > 0 {
+			autoPatchable = true
+
+			configured := func(talkgroup uint) bool {
+				_, ok := controller.Patches.GetPatch(call.System, talkgroup)
+				return ok
+			}
+
+			if id, storedOn, found := controller.Calls.GetAutoPatchDuplicate(call, controller.Options.DuplicateDetectionTimeFrame, configured, controller.Database); found {
+				collapsed = true
+
+				if !controller.PluginDispatch.KeepDuplicate(call) {
+					if err := controller.Calls.AddPatch(id, arrivedOn, controller.Database); err != nil {
+						logError(err)
+					} else {
+						// See the configured patch above: listeners already
+						// hold the first copy, without this talkgroup on it.
+						controller.EmitPatchUpdateToClients(id)
+					}
+
+					logCall(call, LogLevelInfo, fmt.Sprintf("patch detected with talkgroup %v (same radio id %v), adding talkgroup %v", storedOn, source, arrivedOn))
+
+					return
+				}
+
+				logCall(call, LogLevelInfo, "duplicate kept by plugin")
+			}
+		}
+	}
+
 	// Runs for a patched talkgroup as well as an ordinary one. A patch says
 	// what to do with the same transmission arriving on its other members; it
 	// says nothing about one talkgroup delivering the same recording twice,
@@ -879,8 +918,14 @@ func (controller *Controller) IngestCall(call *Call) {
 		// whichever one happened to arrive first. The downstream then shows
 		// the transmission unpatched, on the wrong talkgroup, with no way to
 		// learn better.
+		//
+		// With auto detection on, any call carrying a radio id may yet turn
+		// out to be patched, so those wait too — for the same window the
+		// detection matches within.
 		if patched {
-			controller.forwardPatchedDownstream(call, patchDelay)
+			controller.forwardPatchedDownstream(call, time.Duration(patchDelay)*time.Second)
+		} else if autoPatchable {
+			controller.forwardPatchedDownstream(call, time.Duration(controller.Options.DuplicateDetectionTimeFrame)*time.Millisecond)
 		} else {
 			controller.EmitCallToDownstreams(call)
 		}

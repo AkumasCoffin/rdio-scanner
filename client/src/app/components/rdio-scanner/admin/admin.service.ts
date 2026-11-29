@@ -317,6 +317,7 @@ export interface LogsQueryOptions {
 export interface Options {
     afsSystems?: string;
     audioConversion?: 0 | 1 | 2 | 3;
+    autoDetectPatches?: boolean;
     autoPopulate?: boolean;
     branding?: string;
     dimmerDelay?: number;
@@ -882,6 +883,7 @@ export class RdioScannerAdminService implements OnDestroy {
             afsSystems: [options?.afsSystems, this.validateAfsSystems()],
             audioConversion: [options?.audioConversion],
             autoPopulate: [options?.autoPopulate],
+            autoDetectPatches: [options?.autoDetectPatches ?? false],
             branding: [options?.branding],
             dimmerDelay: [options?.dimmerDelay, [Validators.required, Validators.min(0)]],
             disableDuplicateDetection: [options?.disableDuplicateDetection],

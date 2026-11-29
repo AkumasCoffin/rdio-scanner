@@ -43,6 +43,12 @@ export class RdioScannerAdminPatchesComponent {
         return (systems?.controls || []) as FormGroup[];
     }
 
+    // The auto detect toggle is a server option, shown here because this is
+    // where patches are thought about. Reached the same way as the systems.
+    get options(): FormGroup | null {
+        return (this.form?.root.get('options') as FormGroup) || null;
+    }
+
     @ViewChildren(MatExpansionPanel) private panels: QueryList<MatExpansionPanel> | undefined;
 
     constructor(private adminService: RdioScannerAdminService) { }

@@ -571,6 +571,95 @@ func (calls *Calls) GetPatchDuplicate(call *Call, homes []uint, delay uint, db *
 	return bestId, bestTalkgroup, found
 }
 
+// GetAutoPatchDuplicate finds the stored call an unconfigured patched copy
+// duplicates, and the talkgroup it is filed under.
+//
+// This is patch detection with nothing declared: one radio cannot key up on
+// two talkgroups at once, so two calls on different talkgroups of one system,
+// carrying the same radio id at the same moment, are one transmission that
+// went over a patch. "The same moment" is the duplicate detection time frame
+// either side, the same window that decides whether one talkgroup delivered a
+// recording twice.
+//
+// A call with no radio id never matches. Without one there is nothing to tell
+// a patch from two unrelated transmissions that happened to start together.
+//
+// skip names talkgroups that must not be matched against — those a configured
+// patch already answers for — so a declared patch and this never both claim a
+// call, whichever copy arrives first.
+//
+// Where the window admits several candidates, the nearest in time wins, as in
+// GetPatchDuplicate.
+func (calls *Calls) GetAutoPatchDuplicate(call *Call, msTimeFrame uint, skip func(talkgroup uint) bool, db *Database) (uint, uint, bool) {
+	source, ok := callIdAsUint(call.Source)
+	if !ok || source == 0 {
+		return 0, 0, false
+	}
+
+	at := call.DateTime.UTC()
+	window := time.Duration(msTimeFrame) * time.Millisecond
+
+	rows, err := db.Query(
+		"select `id`, `talkgroup`, `dateTime` from `rdioScannerCalls` where (`dateTime` between ? and ?) and `system` = ? and `source` = ? and `talkgroup` <> ? order by `dateTime`, `id`",
+		at.Add(-window), at.Add(window), call.System, source, call.Talkgroup,
+	)
+	if err != nil {
+		return 0, 0, false
+	}
+
+	defer rows.Close()
+
+	var (
+		bestId        uint
+		bestTalkgroup uint
+		bestGap       time.Duration
+		found         bool
+	)
+
+	for rows.Next() {
+		var (
+			rowId        sql.NullFloat64
+			rowTalkgroup uint
+			rowDateTime  any
+		)
+
+		if err = rows.Scan(&rowId, &rowTalkgroup, &rowDateTime); err != nil {
+			return 0, 0, false
+		}
+
+		if !rowId.Valid || rowId.Float64 <= 0 {
+			continue
+		}
+
+		if skip != nil && skip(rowTalkgroup) {
+			continue
+		}
+
+		stored, perr := db.ParseDateTime(rowDateTime)
+		if perr != nil {
+			continue
+		}
+
+		gap := stored.UTC().Sub(at)
+		if gap < 0 {
+			gap = -gap
+		}
+
+		if !found || gap < bestGap {
+			bestId = uint(rowId.Float64)
+			bestTalkgroup = rowTalkgroup
+			bestGap = gap
+			found = true
+		}
+	}
+
+	if err = rows.Err(); err != nil {
+		return 0, 0, false
+	}
+
+	return bestId, bestTalkgroup, found
+}
+
 // PromoteCall refiles a stored call onto another talkgroup.
 //
 // This is the patch primary taking over: the call was filed under the

@@ -845,3 +845,148 @@ func TestPatchDuplicateWithNoOtherTalkgroupFindsNothing(t *testing.T) {
 		t.Error("a patch naming only the arrival talkgroup matched something")
 	}
 }
+
+// Auto detection: the same radio on two talkgroups of one system at the same
+// moment is one transmission over a patch. Nothing else is.
+func TestAutoPatchMatchesTheSameRadioOnAnotherTalkgroup(t *testing.T) {
+	db := newTestDatabase(t)
+	defer db.Sql.Close()
+
+	calls := NewCalls()
+
+	at := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+
+	first := &Call{System: 1, Talkgroup: 200, Source: uint(4401), DateTime: at, Audio: []byte{0x01}, AudioName: "first.wav"}
+
+	if _, _, found := calls.GetAutoPatchDuplicate(first, 500, nil, db); found {
+		t.Fatal("the first copy matched a call that is not there")
+	}
+
+	id, err := calls.WriteCall(first, db)
+	if err != nil {
+		t.Fatalf("write first: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		call      *Call
+		window    uint
+		skip      func(uint) bool
+		wantFound bool
+	}{
+		{
+			name:      "same radio, same timestamp, another talkgroup",
+			call:      &Call{System: 1, Talkgroup: 300, Source: uint(4401), DateTime: at},
+			window:    500,
+			wantFound: true,
+		},
+		{
+			name:      "inside the time frame",
+			call:      &Call{System: 1, Talkgroup: 300, Source: uint(4401), DateTime: at.Add(400 * time.Millisecond)},
+			window:    500,
+			wantFound: true,
+		},
+		{
+			name:   "outside the time frame",
+			call:   &Call{System: 1, Talkgroup: 300, Source: uint(4401), DateTime: at.Add(3 * time.Second)},
+			window: 500,
+		},
+		{
+			name:      "a zero time frame still matches the exact timestamp",
+			call:      &Call{System: 1, Talkgroup: 300, Source: uint(4401), DateTime: at},
+			window:    0,
+			wantFound: true,
+		},
+		{
+			name:   "a different radio",
+			call:   &Call{System: 1, Talkgroup: 300, Source: uint(4402), DateTime: at},
+			window: 500,
+		},
+		{
+			name:   "no radio id",
+			call:   &Call{System: 1, Talkgroup: 300, DateTime: at},
+			window: 500,
+		},
+		{
+			name:   "the same talkgroup is the duplicate check's business",
+			call:   &Call{System: 1, Talkgroup: 200, Source: uint(4401), DateTime: at},
+			window: 500,
+		},
+		{
+			name:   "another system",
+			call:   &Call{System: 2, Talkgroup: 300, Source: uint(4401), DateTime: at},
+			window: 500,
+		},
+		{
+			name:   "the stored call sits on a configured patch's talkgroup",
+			call:   &Call{System: 1, Talkgroup: 300, Source: uint(4401), DateTime: at},
+			window: 500,
+			skip:   func(talkgroup uint) bool { return talkgroup == 200 },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			found, storedOn, ok := calls.GetAutoPatchDuplicate(tc.call, tc.window, tc.skip, db)
+
+			if ok != tc.wantFound {
+				t.Fatalf("found is %v, want %v", ok, tc.wantFound)
+			}
+
+			if ok && (found != id || storedOn != 200) {
+				t.Errorf("resolved to call %v on talkgroup %v, want call %v on 200", found, storedOn, id)
+			}
+		})
+	}
+}
+
+// Of two candidates in the window, the copy belongs to the nearer one.
+func TestAutoPatchPicksTheNearestCall(t *testing.T) {
+	db := newTestDatabase(t)
+	defer db.Sql.Close()
+
+	calls := NewCalls()
+
+	at := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+
+	if _, err := calls.WriteCall(&Call{System: 1, Talkgroup: 100, Source: uint(4401), DateTime: at.Add(-900 * time.Millisecond), Audio: []byte{0x01}, AudioName: "far.wav"}, db); err != nil {
+		t.Fatalf("write far: %v", err)
+	}
+
+	near, err := calls.WriteCall(&Call{System: 1, Talkgroup: 200, Source: uint(4401), DateTime: at.Add(100 * time.Millisecond), Audio: []byte{0x02}, AudioName: "near.wav"}, db)
+	if err != nil {
+		t.Fatalf("write near: %v", err)
+	}
+
+	found, storedOn, ok := calls.GetAutoPatchDuplicate(&Call{System: 1, Talkgroup: 300, Source: uint(4401), DateTime: at}, 1000, nil, db)
+	if !ok || found != near || storedOn != 200 {
+		t.Errorf("resolved to (%v, %v, %v), want the nearer call %v on 200", found, storedOn, ok, near)
+	}
+}
+
+func TestOptionsAutoDetectPatchesRoundTrip(t *testing.T) {
+	db := newTestDatabase(t)
+	defer db.Sql.Close()
+
+	options := NewOptions()
+	if err := options.Read(db); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+
+	if options.AutoDetectPatches {
+		t.Fatal("auto detect patches is on by default")
+	}
+
+	options.FromMap(map[string]any{"autoDetectPatches": true})
+
+	if err := options.Write(db); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	read := NewOptions()
+	if err := read.Read(db); err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+
+	if !read.AutoDetectPatches {
+		t.Error("auto detect patches did not survive a save")
+	}
+}

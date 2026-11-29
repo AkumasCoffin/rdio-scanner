@@ -8,6 +8,20 @@
         them identically.</p>
     <button type="button" mat-button color="accent" (click)="add()">New patch</button>
 </div>
+<div class="row" *ngIf="options" [formGroup]="options">
+    <p>
+        <span class="mat-body">Auto detect patches</span><br>
+        <span class="mat-caption">Treat two calls on different talkgroups of one system as a patch when they carry
+            the same radio ID and are stamped within the duplicate detection time frame of each other. The first
+            copy to arrive keeps the call and the other talkgroup is added to it, as with a patch defined below.
+            Calls without a radio ID are never matched, and a talkgroup in a patch defined below is left to that
+            patch. While this is on, calls with a radio ID are forwarded downstream a couple of seconds later, so
+            the patch goes with them.</span>
+    </p>
+    <div>
+        <mat-slide-toggle color="primary" formControlName="autoDetectPatches"></mat-slide-toggle>
+    </div>
+</div>
 <p *ngIf="!patches.length" class="mat-small text-center">No defined patches</p>
 <mat-accordion displayMode="flat" cdkDropList [cdkDropListAutoScrollStep]=64 [cdkDropListData]="patches"
     (cdkDropListDropped)="drop($event)">

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### In 6.14.6-beta.2
+
+- **Patches can be detected without being defined.** A new **Auto detect
+  patches** switch on the Patches tab of the admin page, off by default. With
+  it on, two calls on different talkgroups of one system that carry the same
+  radio ID and are stamped within the duplicate detection time frame of each
+  other are treated as one patched transmission: the first to arrive is kept,
+  the other talkgroup is added to it, and it shows PATCH and reaches listeners
+  of either talkgroup, as a defined patch does. A call with no radio ID is
+  never matched, and a talkgroup that belongs to a defined patch is left to
+  that patch. While the switch is on, calls with a radio ID are forwarded
+  downstream about two seconds later than before, so that the forwarded call
+  carries the patch.
+
 ### In 6.14.6-beta.1
 
 A test build, to find out why some calls arrive under the wrong system.

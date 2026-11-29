@@ -29,6 +29,11 @@ type Options struct {
 	AfsSystems                  string `json:"afsSystems"`
 	AudioConversion             uint   `json:"audioConversion"`
 	AutoPopulate                bool   `json:"autoPopulate"`
+	// AutoDetectPatches collapses two calls on different talkgroups of one
+	// system into a single patched call when they carry the same radio id and
+	// are stamped within the duplicate detection time frame of each other.
+	// Off by default. A talkgroup in a configured patch is left to that patch.
+	AutoDetectPatches           bool   `json:"autoDetectPatches"`
 	Branding                    string `json:"branding"`
 	DimmerDelay                 uint   `json:"dimmerDelay"`
 	DisableDuplicateDetection   bool   `json:"disableDuplicateDetection"`
@@ -136,6 +141,7 @@ func (options *Options) FromMap(m map[string]any) *Options {
 	setStr("afsSystems", &options.AfsSystems)
 	setUint("audioConversion", &options.AudioConversion)
 	setBool("autoPopulate", &options.AutoPopulate)
+	setBool("autoDetectPatches", &options.AutoDetectPatches)
 	setStr("branding", &options.Branding)
 	setUint("dimmerDelay", &options.DimmerDelay)
 
@@ -193,6 +199,7 @@ func (options *Options) optionKeyValuePairs() []struct {
 		{"afsSystems", options.AfsSystems},
 		{"audioConversion", options.AudioConversion},
 		{"autoPopulate", options.AutoPopulate},
+		{"autoDetectPatches", options.AutoDetectPatches},
 		{"branding", options.Branding},
 		{"dimmerDelay", options.DimmerDelay},
 		{"disableDuplicateDetection", options.DisableDuplicateDetection},
@@ -278,6 +285,7 @@ func (options *Options) Read(db *Database) error {
 	options.adminPasswordNeedChange = defaults.adminPasswordNeedChange
 	options.AudioConversion = defaults.options.audioConversion
 	options.AutoPopulate = defaults.options.autoPopulate
+	options.AutoDetectPatches = false
 	options.DimmerDelay = defaults.options.dimmerDelay
 	options.DisableDuplicateDetection = defaults.options.disableDuplicateDetection
 	options.DuplicateDetectionTimeFrame = defaults.options.duplicateDetectionTimeFrame
@@ -348,6 +356,7 @@ func (options *Options) Read(db *Database) error {
 		applyStr("afsSystems", &options.AfsSystems)
 		applyUint("audioConversion", &options.AudioConversion)
 		applyBool("autoPopulate", &options.AutoPopulate)
+		applyBool("autoDetectPatches", &options.AutoDetectPatches)
 		applyStr("branding", &options.Branding)
 		applyUint("dimmerDelay", &options.DimmerDelay)
 		applyBool("disableDuplicateDetection", &options.DisableDuplicateDetection)
