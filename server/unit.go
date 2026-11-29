@@ -176,10 +176,9 @@ func (units *Units) Read(db *Database, systemId uint) error {
 
 func (units *Units) Write(db *Database, systemId uint) error {
 	var (
-		count uint
-		err   error
-		ids   = []uint{}
-		rows  *sql.Rows
+		err  error
+		ids  = []uint{}
+		rows *sql.Rows
 	)
 
 	units.mutex.Lock()
@@ -231,36 +230,109 @@ func (units *Units) Write(db *Database, systemId uint) error {
 		}
 	}
 
+	// Three steps, each there because of what the one before it cost.
+	//
+	// First, a unit untouched since it was read, whose row is still there, is
+	// not written at all. Every unit used to be looked up and rewritten on
+	// every write, and a write happens whenever a call teaches the server
+	// anything — one new unit id is enough. On a system with a few thousand
+	// units and talkgroups that was nine thousand statements, two seconds on
+	// Postgres, run on the goroutine that ingests calls.
+	//
+	// Second, a save from the admin form carries no memory of what was read:
+	// every unit in it looks changed. So when many do, the stored rows are
+	// read back once and compared, and only the units that really differ are
+	// written. Without this a save that changed one label still sent two
+	// statements for every unit and talkgroup on the server — 25 seconds on
+	// Postgres for 25,000 of them, to change nothing.
+	//
+	// Third, whether a row exists is already known from the ids read above,
+	// so nothing is looked up per row, and new rows go in many to a statement.
+	dirty := []*Unit{}
+
 	for _, unit := range units.List {
-		// Untouched since it was read, and its row is still there: nothing
-		// to write.
-		//
-		// Every unit used to be looked up and rewritten on every write, and
-		// a write happens whenever a call teaches the server anything — one
-		// new unit id is enough. On a system with a few thousand units and
-		// talkgroups that was nine thousand statements, two seconds on
-		// Postgres, run on the goroutine that ingests calls: every other
-		// call waited behind it, each time a radio nobody had seen keyed up.
 		if unit.stored != "" && unit.stored == unit.signature() && present[unit.Id] {
 			continue
 		}
 
-		if err = db.QueryRow("select count(*) from `rdioScannerUnits` where `id` = ? and `systemId` = ?", unit.Id, systemId).Scan(&count); err != nil {
-			break
+		dirty = append(dirty, unit)
+	}
+
+	if len(dirty) == 0 {
+		return nil
+	}
+
+	held := map[uint]string{}
+
+	if len(dirty) > configWriteBulkThreshold {
+		if rows, err = db.Query("select `id`, `label`, `order` from `rdioScannerUnits` where `systemId` = ?", systemId); err != nil {
+			return formatError(err)
 		}
 
-		if count == 0 {
-			if _, err = db.Exec("insert into `rdioScannerUnits` (`id`, `label`, `order`, `systemId`) values (?, ?, ?, ?)", unit.Id, unit.Label, unit.Order, systemId); err != nil {
+		for rows.Next() {
+			row := &Unit{}
+
+			if err = rows.Scan(&row.Id, &row.Label, &row.Order); err != nil {
 				break
 			}
 
-		} else if _, err = db.Exec("update `rdioScannerUnits` set `label` = ?, `order` = ? where `id` = ? and `systemId` = ?", unit.Label, unit.Order, unit.Id, systemId); err != nil {
-			break
+			held[row.Id] = row.signature()
+		}
+
+		if err == nil {
+			err = rows.Err()
+		}
+
+		rows.Close()
+
+		if err != nil {
+			return formatError(err)
 		}
 	}
 
-	if err != nil {
-		return formatError(err)
+	inserts := []*Unit{}
+	queued := map[uint]int{}
+
+	for _, unit := range dirty {
+		if !present[unit.Id] {
+			// The same id listed twice: the later one wins, as it did when
+			// the second was written over the first.
+			if at, ok := queued[unit.Id]; ok {
+				inserts[at] = unit
+			} else {
+				queued[unit.Id] = len(inserts)
+				inserts = append(inserts, unit)
+			}
+
+			continue
+		}
+
+		if signature, ok := held[unit.Id]; ok && signature == unit.signature() {
+			continue
+		}
+
+		if _, err = db.Exec("update `rdioScannerUnits` set `label` = ?, `order` = ? where `id` = ? and `systemId` = ?", unit.Label, unit.Order, unit.Id, systemId); err != nil {
+			return formatError(err)
+		}
+	}
+
+	for start := 0; start < len(inserts); start += configInsertBatch {
+		end := start + configInsertBatch
+		if end > len(inserts) {
+			end = len(inserts)
+		}
+
+		marks := make([]string, 0, end-start)
+		args := make([]any, 0, (end-start)*4)
+
+		for _, unit := range inserts[start:end] {
+			marks = append(marks, "(?, ?, ?, ?)")
+			args = append(args, unit.Id, unit.Label, unit.Order, systemId)
+		}
+
+		if _, err = db.Exec("insert into `rdioScannerUnits` (`id`, `label`, `order`, `systemId`) values "+strings.Join(marks, ", "), args...); err != nil {
+			return formatError(err)
+		}
 	}
 
 	return nil

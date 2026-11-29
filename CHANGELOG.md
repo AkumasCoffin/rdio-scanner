@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Saving the configuration no longer rewrites every talkgroup and unit.**
+  A save used to write every talkgroup and unit on the server, two statements
+  each, whatever had been edited. On a server with 5,000 talkgroups and 20,000
+  units that took about 25 seconds on PostgreSQL and longer on MariaDB, to
+  change one setting. Only the rows that differ from what is stored are
+  written now, and new rows go in many to a statement, so the same save takes
+  well under a second on PostgreSQL and about a second and a half on MariaDB.
+  A large import is quicker for the same reason.
+- **The admin page sends only the sections that were edited.** It compared
+  each section with what the server had sent, and the two are never written
+  the same way, so systems, options, patches and dirwatches were sent on
+  every save. It also rebuilt the whole form twice after each save, once for
+  the reply and once for the copy the server pushes to every open admin page.
+
 ### In 6.14.6-beta.2
 
 - **Patches can be detected without being defined.** A new **Auto detect

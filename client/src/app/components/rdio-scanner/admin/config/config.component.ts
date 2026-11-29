@@ -94,6 +94,21 @@ export class RdioScannerAdminConfigComponent implements OnDestroy, OnInit {
 
     private loaded = false;
 
+    // Each section as the form held it when it was last in step with the
+    // server, as text. What save() compares against: see there.
+    private baseline: { [section: string]: string } = {};
+
+    private snapshot(form: FormGroup): { [section: string]: string } {
+        const raw = form.getRawValue();
+        const sections: { [section: string]: string } = {};
+
+        for (const key of Object.keys(raw)) {
+            sections[key] = JSON.stringify(raw[key]);
+        }
+
+        return sections;
+    }
+
     private eventSubscription = this.adminService.event.subscribe(async (event: AdminEvent) => {
         if ('authenticated' in event && event.authenticated === true) {
             this.config = await this.adminService.getConfig();
@@ -104,9 +119,16 @@ export class RdioScannerAdminConfigComponent implements OnDestroy, OnInit {
         }
 
         if ('config' in event) {
+            // Every save is answered twice: once in the reply to the save and
+            // once more by this push, which goes to every open admin page.
+            // Rebuilding the form for the second copy doubled the wait after a
+            // save on a server with thousands of talkgroups and units, to show
+            // exactly what was already on screen.
+            const same = !!this.config && JSON.stringify(event.config) === JSON.stringify(this.config);
+
             this.config = event.config;
 
-            if (this.loaded && this.form?.pristine) {
+            if (!same && this.loaded && this.form?.pristine) {
                 this.reset();
             }
         }
@@ -157,6 +179,10 @@ export class RdioScannerAdminConfigComponent implements OnDestroy, OnInit {
 
         this.form = this.adminService.newConfigForm(config);
 
+        // An import hands in a configuration the server has not seen, so its
+        // sections are measured against the one it has.
+        this.baseline = this.snapshot(config === this.config ? this.form : this.adminService.newConfigForm(this.config));
+
         this.form.statusChanges.subscribe(() => {
             this.ngChangeDetectorRef.markForCheck();
         });
@@ -206,12 +232,20 @@ export class RdioScannerAdminConfigComponent implements OnDestroy, OnInit {
     async save(): Promise<void> {
         if (!this.form) return;
 
+        // Only the sections that were edited are sent, measured against the
+        // form as it was built rather than against what the server sent.
+        //
+        // The two are never written the same way — the server lists a
+        // system's fields in a different order from the form, and sends
+        // fields the form does not hold — so compared directly, systems,
+        // options, patches and dirwatches looked changed on every save.
+        // Switching one option therefore sent every talkgroup and unit there
+        // is, for the server to write again.
         const raw = this.form.getRawValue();
-        const original: any = this.config ?? {};
         const payload: any = {};
 
         for (const key of Object.keys(raw)) {
-            if (JSON.stringify(raw[key]) !== JSON.stringify(original[key])) {
+            if (JSON.stringify(raw[key]) !== this.baseline[key]) {
                 payload[key] = raw[key];
             }
         }
