@@ -26,7 +26,30 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { queuePosition } from './call-queue-order.ts';
+import { mergeNewestFirst, queuePosition } from './call-queue-order.ts';
+
+test('a call received late joins the list where its time puts it', () => {
+    const at = (seconds, id) => ({ id, dateTime: new Date(Date.UTC(2026, 0, 1, 12, 0, seconds)) });
+
+    // Loaded newest first; then a batch holding one newer call and one that
+    // began before a row already showing.
+    const merged = mergeNewestFirst([at(40, 5), at(15, 4)], [at(30, 3), at(20, 2), at(10, 1)]);
+
+    assert.deepEqual(merged.map((c) => c.id), [5, 3, 2, 4, 1]);
+});
+
+test('calls at the same time are listed by id, newest first', () => {
+    const at = (id) => ({ id, dateTime: '2026-01-01T12:00:00Z' });
+
+    assert.deepEqual(mergeNewestFirst([at(3)], [at(4), at(2)]).map((c) => c.id), [4, 3, 2]);
+});
+
+test('a batch that is all newer simply goes on top', () => {
+    const at = (seconds, id) => ({ id, dateTime: new Date(Date.UTC(2026, 0, 1, 12, 0, seconds)) });
+
+    assert.deepEqual(mergeNewestFirst([at(50, 3), at(40, 2)], [at(30, 1)]).map((c) => c.id), [3, 2, 1]);
+    assert.deepEqual(mergeNewestFirst([at(50, 3)], []).map((c) => c.id), [3]);
+});
 
 const at = (seconds, id) => ({ id, dateTime: new Date(Date.UTC(2026, 0, 1, 12, 0, seconds)) });
 

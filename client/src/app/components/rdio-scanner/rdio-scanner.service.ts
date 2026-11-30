@@ -23,7 +23,7 @@ import { Router } from '@angular/router';
 import { interval, Subscription, timer } from 'rxjs';
 import { takeWhile } from 'rxjs/operators';
 import { AppUpdateService } from '../../shared/update/update.service';
-import { queuePosition } from './call-queue-order';
+import { mergeNewestFirst, queuePosition } from './call-queue-order';
 import { RdioScannerPluginHostService } from './plugins/plugin-host.service';
 import {
     RdioScannerAvoidOptions,
@@ -3067,7 +3067,10 @@ export class RdioScannerService implements OnDestroy {
                             if (arrived.length < chunk.results.length) {
                                 this.playbackList = {
                                     ...this.playbackList,
-                                    results: arrived.concat(this.playbackList.results),
+                                    // By time, not on top: a call received
+                                    // late can be older than rows loaded
+                                    // already. See mergeNewestFirst.
+                                    results: mergeNewestFirst(arrived, this.playbackList.results),
                                 };
 
                             } else {

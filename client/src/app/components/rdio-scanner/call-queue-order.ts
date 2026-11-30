@@ -45,6 +45,47 @@ function timeOf(call: TimedCall): number {
 }
 
 /**
+ * Joins newly received calls onto a newest-first list, each where its time
+ * puts it.
+ *
+ * The search list is ordered by time, newest first, and so is each batch the
+ * live update brings. Putting a batch on top of the list is only right when
+ * everything in it is newer than everything loaded, and it often is not: a
+ * long transmission is received after shorter ones that began later, so it
+ * turns up in a later batch than they did and belongs below them. Stacked on
+ * top instead, the list stops being in time order, and whatever plays through
+ * it appears to jump around.
+ *
+ * Ordered as the server orders a page: by time, then by id, both descending.
+ * A call with no usable time stays at the end it was given.
+ */
+export function mergeNewestFirst<T extends TimedCall & { id?: number }>(arrived: T[], loaded: T[]): T[] {
+    const merged: T[] = [];
+
+    const before = (a: T, b: T): boolean => {
+        const ta = timeOf(a);
+        const tb = timeOf(b);
+
+        if (ta !== tb) {
+            return ta > tb;
+        }
+
+        return (a.id ?? 0) > (b.id ?? 0);
+    };
+
+    let i = 0;
+    let j = 0;
+
+    while (i < arrived.length && j < loaded.length) {
+        // An unreadable time compares false both ways; the arrival goes first,
+        // which is where it went before any of this.
+        merged.push(before(loaded[j], arrived[i]) ? loaded[j++] : arrived[i++]);
+    }
+
+    return merged.concat(arrived.slice(i), loaded.slice(j));
+}
+
+/**
  * The index at which `call` belongs in `queue`.
  *
  * Walks back from the end past every waiting call that started later. A call

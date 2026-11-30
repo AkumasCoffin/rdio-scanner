@@ -10,6 +10,10 @@
   waiting in the queue is now placed by its own time, in the webapp and the
   Android app. Nothing is delayed for it — only calls that were already
   waiting are reordered.
+- **Live update keeps the search list in time order.** New calls were stacked
+  on top of the list as they were received, so a call received late sat above
+  calls that began after it. Each new call now joins the list where its time
+  puts it.
 - **Saving the configuration no longer rewrites every talkgroup and unit.**
   A save used to write every talkgroup and unit on the server, two statements
   each, whatever had been edited. On a server with 5,000 talkgroups and 20,000
