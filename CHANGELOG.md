@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Queued calls play in the order they happened.** Calls reach a listener in
+  the order the server received them, and a recorder uploads a transmission
+  when it ends, so a long one lands after shorter ones that began later. The
+  queue played them as received: a reply could come before the question, and
+  the call marked as playing hopped up and down the search list. A call
+  waiting in the queue is now placed by its own time, in the webapp and the
+  Android app. Nothing is delayed for it — only calls that were already
+  waiting are reordered.
 - **Saving the configuration no longer rewrites every talkgroup and unit.**
   A save used to write every talkgroup and unit on the server, two statements
   each, whatever had been edited. On a server with 5,000 talkgroups and 20,000

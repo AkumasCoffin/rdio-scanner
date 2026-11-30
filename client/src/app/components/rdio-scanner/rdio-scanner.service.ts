@@ -23,6 +23,7 @@ import { Router } from '@angular/router';
 import { interval, Subscription, timer } from 'rxjs';
 import { takeWhile } from 'rxjs/operators';
 import { AppUpdateService } from '../../shared/update/update.service';
+import { queuePosition } from './call-queue-order';
 import { RdioScannerPluginHostService } from './plugins/plugin-host.service';
 import {
     RdioScannerAvoidOptions,
@@ -286,6 +287,9 @@ export class RdioScannerService implements OnDestroy {
     private call: RdioScannerCall | undefined;
     private callPrevious: RdioScannerCall | undefined;
     private callQueue: RdioScannerCall[] = [];
+    // Calls put at the head of the queue because the listener asked for them.
+    // Nothing is placed ahead of these, whatever its time.
+    private callQueuePinned = new WeakSet<RdioScannerCall>();
 
     // Cache of decoded call durations (id -> seconds), used to compute the
     // combined "queue delay" shown on the LCD. Filled lazily by decoding each
@@ -2239,11 +2243,7 @@ export class RdioScannerService implements OnDestroy {
                 { id: call.id, system: call.system, talkgroup: call.talkgroup });
             return;
         }
-        if (priority) {
-            this.callQueue.unshift(call);
-        } else {
-            this.callQueue.push(call);
-        }
+        this.placeInQueue(call, priority);
         this.ensureCallDuration(call);
         this.maybeAutoJumpAhead();
         if (this.audioSource || this.call || this.livefeedPaused || this.skipDelay) {
@@ -2254,6 +2254,21 @@ export class RdioScannerService implements OnDestroy {
         } else {
             this.play();
         }
+    }
+
+    // placeInQueue puts a call among the ones waiting to play: at the head if
+    // the listener asked for it, otherwise by its own time. See
+    // call-queue-order.ts for why arrival order is not good enough.
+    private placeInQueue(call: RdioScannerCall, priority: boolean): void {
+        if (priority) {
+            this.callQueuePinned.add(call);
+            this.callQueue.unshift(call);
+            return;
+        }
+
+        const index = queuePosition(this.callQueue, call, (waiting) => this.callQueuePinned.has(waiting));
+
+        this.callQueue.splice(index, 0, call);
     }
 
     // flushPendingTranscripts dumps all held calls into the queue in their
@@ -2285,12 +2300,7 @@ export class RdioScannerService implements OnDestroy {
             return;
         }
 
-        if (options?.priority) {
-            this.callQueue.unshift(call);
-
-        } else {
-            this.callQueue.push(call);
-        }
+        this.placeInQueue(call, !!options?.priority);
 
         this.ensureCallDuration(call);
         this.maybeAutoJumpAhead();
