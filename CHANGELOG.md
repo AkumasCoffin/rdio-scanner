@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+### In 6.14.6-beta.3
+
 - **Queued calls play in the order they happened.** Calls reach a listener in
   the order the server received them, and a recorder uploads a transmission
   when it ends, so a long one lands after shorter ones that began later. The
