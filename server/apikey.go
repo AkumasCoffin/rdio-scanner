@@ -60,9 +60,12 @@ func (apikey *Apikey) FromMap(m map[string]any) *Apikey {
 
 	switch v := m["systems"].(type) {
 	case []any:
-		if b, err := json.Marshal(v); err == nil {
-			apikey.Systems = string(b)
-		}
+		// Kept as the list it is, the shape a read from the database gives
+		// and the only one HasAccess understands. It used to be turned into
+		// its JSON text here and stay that way until the save finished and
+		// re-read the table — so for the length of every config save a
+		// scoped entry matched nothing.
+		apikey.Systems = v
 	case string:
 		apikey.Systems = v
 	}
@@ -160,7 +163,8 @@ func (apikeys *Apikeys) Read(db *Database) error {
 	apikeys.mutex.Lock()
 	defer apikeys.mutex.Unlock()
 
-	apikeys.List = []*Apikey{}
+	// Built aside and swapped in on success: see Groups.Read.
+	list := []*Apikey{}
 
 	formatError := func(err error) error {
 		return fmt.Errorf("apikeys.read: %v", err)
@@ -197,7 +201,11 @@ func (apikeys *Apikeys) Read(db *Database) error {
 			apikey.Systems = []any{}
 		}
 
-		apikeys.List = append(apikeys.List, apikey)
+		list = append(list, apikey)
+	}
+
+	if err == nil {
+		err = rows.Err()
 	}
 
 	rows.Close()
@@ -205,6 +213,8 @@ func (apikeys *Apikeys) Read(db *Database) error {
 	if err != nil {
 		return formatError(err)
 	}
+
+	apikeys.List = list
 
 	return nil
 }
@@ -236,7 +246,8 @@ func (apikeys *Apikeys) Write(db *Database) error {
 		}
 		remove := true
 		for _, apikey := range apikeys.List {
-			if apikey.Id == nil || apikey.Id == id {
+			// See Accesses.Write: a new entry must not keep every old row.
+			if apikey.Id == id {
 				remove = false
 				break
 			}
@@ -257,7 +268,7 @@ func (apikeys *Apikeys) Write(db *Database) error {
 			s := string(b)
 			s = strings.ReplaceAll(s, "[", "(")
 			s = strings.ReplaceAll(s, "]", ")")
-			q := fmt.Sprintf("delete from `rdioScannerApikeys` where `_id` in %v", s)
+			q := fmt.Sprintf("delete from `rdioScannerApiKeys` where `_id` in %v", s)
 			if _, err = db.Exec(q); err != nil {
 				return formatError(err)
 			}
@@ -265,12 +276,7 @@ func (apikeys *Apikeys) Write(db *Database) error {
 	}
 
 	for _, apikey := range apikeys.List {
-		switch apikey.Systems {
-		case "*":
-			systems = `"*"`
-		default:
-			systems = apikey.Systems
-		}
+		systems = scopeColumnValue(apikey.Systems)
 
 		if err = db.QueryRow("select count(*) from `rdioScannerApiKeys` where `_id` = ?", apikey.Id).Scan(&count); err != nil {
 			break
@@ -279,7 +285,7 @@ func (apikeys *Apikeys) Write(db *Database) error {
 		if count == 0 {
 			idVal, hasId := apikey.Id.(uint)
 			if db.Config.DbType == DbTypePostgres && (!hasId || idVal == 0) {
-				_, err = db.Exec("insert into `rdioScannerApiKeys` (`disabled`, `ident`, `key`, `order`, `systems`) values (?, ?, ?, ?, ?)", apikey.Disabled, apikey.Ident, apikey.Key, apikey.Order, systems)
+				err = db.ExecInsert("rdioScannerApiKeys", "_id", "insert into `rdioScannerApiKeys` (`disabled`, `ident`, `key`, `order`, `systems`) values (?, ?, ?, ?, ?)", apikey.Disabled, apikey.Ident, apikey.Key, apikey.Order, systems)
 			} else {
 				_, err = db.Exec("insert into `rdioScannerApiKeys` (`_id`, `disabled`, `ident`, `key`, `order`, `systems`) values (?, ?, ?, ?, ?, ?)", apikey.Id, apikey.Disabled, apikey.Ident, apikey.Key, apikey.Order, systems)
 			}
@@ -297,4 +303,34 @@ func (apikeys *Apikeys) Write(db *Database) error {
 	}
 
 	return nil
+}
+
+// scopeColumnValue renders a systems scope for the `systems` column of the
+// accesses, API keys and downstreams tables, which hold it as JSON text.
+//
+// The scope lives in memory as "*" or as the decoded list. The writers used to
+// bind whatever they were holding, which was only ever right for a value fresh
+// from a config save: anything read back from the database is a list, and a
+// list is not something a driver can bind. Every write that did not come
+// straight from the admin form — the user-add and user-remove commands, a
+// plugin editing accesses, keys or downstreams — therefore failed outright as
+// soon as one entry on the server was scoped to particular systems.
+func scopeColumnValue(scope any) any {
+	switch v := scope.(type) {
+	case nil:
+		return nil
+
+	case string:
+		if v == "*" {
+			return `"*"`
+		}
+		return v
+
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil
+		}
+		return string(b)
+	}
 }

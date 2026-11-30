@@ -92,8 +92,14 @@ var pluginCapabilities = []struct {
 	}},
 	{"models", "Read and write the server's configuration. See below.", nil},
 	{"calls", "Read calls and audio, publish fields onto them, and create new ones.", []string{
-		"get(id, {audio})", "search(options)", "findId(system, talkgroup, dateTime)",
+		"get(id, {audio}) — blocks this plugin's event loop while it runs",
+		"getAsync(id, {audio}) — returns a promise; the loop keeps running",
+		"search(options) — blocks this plugin's event loop while it runs",
+		"searchAsync(options) — returns a promise; the loop keeps running",
+		"findId(system, talkgroup, dateTime) — blocks this plugin's event loop while it runs",
+		"findIdAsync(system, talkgroup, dateTime) — returns a promise; the loop keeps running",
 		"update(id, {audio, audioName, audioType}) — the write path for a call you reprocessed; nothing else about a call is changeable, use extendField to add to one",
+		"updateAsync(id, {audio, audioName, audioType}) — returns a promise; the loop keeps running",
 		"extendField(spec)",
 		"create({system, talkgroup, audio, dateTime, audioName, audioType, meta}) — goes in the same door an upload does, so blacklists, duplicate detection, conversion and every extension point apply. Returns nothing: the call has only been queued, so it has no id yet. Throws if the queue is full, which is your signal to slow down. Use findId once it exists.",
 	}},
@@ -143,10 +149,10 @@ var pluginCapabilities = []struct {
 		"request({url, method, headers, body, timeoutMs, binary}) — returns a promise; pass binary for an ArrayBuffer body instead of a string, and check `truncated`",
 		"multipart({url, headers, fields, files, timeoutMs, binary}) — the same, for uploads",
 	}},
-	{"routes", "Serve HTTP endpoints.", []string{
+	{"routes", "Serve HTTP endpoints. A handler runs on your plugin's one event loop, so slow work in it delays every other thing your plugin does — including its other requests. Return a promise and do the waiting off the loop. A handler has 90 seconds; past that, or once the loop is far enough behind, the caller is answered without you (503, and it is told to retry).", []string{
 		"register(method, path, handler)", "registerAbsolute(path, handler)",
 	}},
-	{"ws", "Your own websocket commands, over the connection clients already have.", []string{
+	{"ws", "Your own websocket commands, over the connection clients already have. `emit`'s filter is `{client}` to answer one client, `{system, talkgroup}` to reach everyone whose access code allows that talkgroup, or all three to answer one client only if its access code allows the call — which is what a reply carrying a call's data should use.", []string{
 		"on(command, handler)", "emit(filter, command, payload)",
 	}},
 	{"apikeys", "Validate an API key someone handed you.", []string{"verify(key, system, talkgroup)"}},

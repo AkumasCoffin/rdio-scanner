@@ -46,7 +46,6 @@ var pluginAnchors = []string{
 	"panel-stats",
 	"panel-plugin",
 	"fab-plugin-views",
-	"fab-stream-edit",
 
 	// Main screen.
 	"status",
@@ -97,6 +96,8 @@ var pluginAnchors = []string{
 	"admin-stats",
 	"admin-config",
 	"admin-plugins",
+	"plugin-card",
+	"plugin-settings",
 	"admin-logs",
 	"admin-tools",
 	"admin-logout",

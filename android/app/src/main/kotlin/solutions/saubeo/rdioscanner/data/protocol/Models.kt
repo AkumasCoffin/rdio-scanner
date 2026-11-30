@@ -35,6 +35,8 @@ data class TalkgroupDto(
     val tag: String = "",
     val frequency: Double? = null,
     val led: String? = null,
+    /** Second LED color for dual mode; null means fall back to the system's. */
+    val led2: String? = null,
     /** Name of an alert preset (alert1..alert9) to play before this talkgroup's calls. */
     val alert: String? = null,
 )
@@ -50,6 +52,8 @@ data class SystemDto(
     val id: Int,
     val label: String,
     val led: String? = null,
+    /** Second LED color for dual mode. */
+    val led2: String? = null,
     val order: Int? = null,
     val talkgroups: List<TalkgroupDto> = emptyList(),
     val units: List<UnitDto> = emptyList(),
@@ -89,6 +93,13 @@ data class ConfigDto(
     val tagsToggle: Boolean = false,
     val playbackGoesLive: Boolean = false,
     val showListenersCount: Boolean = false,
+    /**
+     * Dual-color LED (#10): the status LED becomes a twin-module lightbar
+     * using led/led2, optionally wig-wag flashing. Defaults keep older
+     * servers, which omit the keys, on the single round LED.
+     */
+    val dualLed: Boolean = false,
+    val wigWagLed: Boolean = false,
     val time12hFormat: Boolean = false,
     val umamiUrl: String? = null,
     val umamiWebsiteId: String? = null,
@@ -241,6 +252,43 @@ data class SearchResults(
     val options: SearchOptions = SearchOptions(),
     val results: List<SearchResultCall> = emptyList(),
 )
+
+/**
+ * One message from the server's System Messages plugin, as it arrives in a
+ * `SYM` frame.
+ *
+ * Every field has a default, so a field a later plugin version adds, drops or
+ * sends as null cannot stop the list from decoding. The two times are doubles
+ * because they are milliseconds written by JavaScript, which may spell a whole
+ * number with an exponent.
+ */
+@Serializable
+data class SystemMessageDto(
+    val id: Long = 0,
+    val revision: Int = 1,
+    val kind: String = SYSTEM_MESSAGE_KIND_SYSTEM,
+    val color: String = "",
+    val title: String = "",
+    val body: String = "",
+    val linkUrl: String = "",
+    val linkLabel: String = "",
+    val startsAt: Double? = null,
+    val endsAt: Double? = null,
+) {
+    /**
+     * What "the listener closed this" is remembered against. The revision goes
+     * up when the message is edited, so an edited message shows again.
+     */
+    val token: String get() = "$id:$revision"
+}
+
+@Serializable
+data class SystemMessagesPayload(
+    val messages: List<SystemMessageDto> = emptyList(),
+)
+
+const val SYSTEM_MESSAGE_KIND_SYSTEM = "system"
+const val SYSTEM_MESSAGE_KIND_MAINTENANCE = "maintenance"
 
 /** `{sysId: {tgId: bool}}` selection payload for LFM. */
 typealias LivefeedMap = Map<Int, Map<Int, Boolean>>

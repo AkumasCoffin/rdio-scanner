@@ -2,6 +2,597 @@
 
 ## Unreleased
 
+- **Queued calls play in the order they happened.** Calls reach a listener in
+  the order the server received them, and a recorder uploads a transmission
+  when it ends, so a long one lands after shorter ones that began later. The
+  queue played them as received: a reply could come before the question, and
+  the call marked as playing hopped up and down the search list. A call
+  waiting in the queue is now placed by its own time, in the webapp and the
+  Android app. Nothing is delayed for it — only calls that were already
+  waiting are reordered.
+- **Live update keeps the search list in time order.** New calls were stacked
+  on top of the list as they were received, so a call received late sat above
+  calls that began after it. Each new call now joins the list where its time
+  puts it.
+- **Saving the configuration no longer rewrites every talkgroup and unit.**
+  A save used to write every talkgroup and unit on the server, two statements
+  each, whatever had been edited. On a server with 5,000 talkgroups and 20,000
+  units that took about 25 seconds on PostgreSQL and longer on MariaDB, to
+  change one setting. Only the rows that differ from what is stored are
+  written now, and new rows go in many to a statement, so the same save takes
+  well under a second on PostgreSQL and about a second and a half on MariaDB.
+  A large import is quicker for the same reason.
+- **The admin page sends only the sections that were edited.** It compared
+  each section with what the server had sent, and the two are never written
+  the same way, so systems, options, patches and dirwatches were sent on
+  every save. It also rebuilt the whole form twice after each save, once for
+  the reply and once for the copy the server pushes to every open admin page.
+
+### In 6.14.6-beta.2
+
+- **Patches can be detected without being defined.** A new **Auto detect
+  patches** switch on the Patches tab of the admin page, off by default. With
+  it on, two calls on different talkgroups of one system that carry the same
+  radio ID and are stamped within the duplicate detection time frame of each
+  other are treated as one patched transmission: the first to arrive is kept,
+  the other talkgroup is added to it, and it shows PATCH and reaches listeners
+  of either talkgroup, as a defined patch does. A call with no radio ID is
+  never matched, and a talkgroup that belongs to a defined patch is left to
+  that patch. While the switch is on, calls with a radio ID are forwarded
+  downstream about two seconds later than before, so that the forwarded call
+  carries the patch.
+
+### In 6.14.6-beta.1
+
+A test build, to find out why some calls arrive under the wrong system.
+
+- **A call rejected for having no matching system and talkgroup says what it
+  was uploaded as.** The log line now ends with the system, talkgroup and
+  group names the upload carried. A forwarding rdio sends those from its own
+  configuration, so they show whether the sender really holds the call under
+  that system number or the number changed on the way.
+
+## Released
+
+## Version 6.14.5
+
+Pairs with stream 0.1.4.
+
+- **Fixed: a plugin's stylesheet could fail to apply when two plugins had
+  styles.** The webapp keeps plugin styles at the end of the page head, and
+  with two or more it moved each behind the other on every frame, for as long
+  as the page was open. A stylesheet loaded from a file is fetched again each
+  time it is moved, so it never stayed applied: the stream overlay drew as a
+  column of plain text, most often over a slower or uncached connection. The
+  same loop ran on the main page, where it only cost work. Stream 0.1.4 avoids
+  it on servers up to 6.14.4.
+
+## Version 6.14.4
+
+Three pre-releases led here; what each added is kept under its own heading.
+The Android app's system messages were not run on a device before release;
+they were confirmed showing on a phone afterwards.
+
+### Since 6.14.4-beta.3
+
+Pairs with system-messages 1.2.1.
+
+- **Android: two more colours for each kind of system message**, matching the
+  plugin from 1.2.0 — teal and pink for system messages, orange and grey for
+  maintenance. The beta.3 app shows a teal or pink message in green.
+- **Fixed, Android: the messages card could open by itself.** Left open when
+  the last message went away, it came back over the display when the next
+  message arrived.
+- **Fixed, Android: the messages could still blink on a quick reconnect**,
+  when the wait for an answer from the connection before ran out during the
+  new one.
+
+### New in 6.14.4-beta.3
+
+Follows a review of the system messages work. Pairs with system-messages 1.1.1.
+
+- **Android: system messages have their own colours per kind**, matching the
+  plugin from 1.1.0 — green, yellow or purple for system messages; blue, amber
+  or red for maintenance. Yellow was missing from the app and showed as blue.
+- **Fixed, Android: a dropped connection blanked the messages** and closed the
+  card under anyone reading it, and the card stayed closed. The list is kept
+  through a reconnect, and dropped when the session ends, the server changes,
+  or a reconnect goes unanswered.
+- **Fixed, Android: a message of a kind the app did not know could not be
+  reopened** once closed.
+- **Fixed: the plugin update check could still report the previous version**
+  after a large push. It found the branch's commit through an endpoint whose
+  answer grows with the commit, and gave up silently past a size limit. It now
+  asks for the branch.
+- **Plugin cards in the admin are marked** with their plugin id, and their
+  Settings button with a stable anchor, so a plugin with a settings panel of
+  its own can open it from there.
+
+### New in 6.14.4-beta.2
+
+- **The Android app shows system messages.** The new System Messages plugin
+  posts system and maintenance messages to listeners; the app now shows them
+  above the display as the webapp does — one row per message in its colour,
+  closable, with a card listing them all. Nothing changes on a server without
+  the plugin. Built and linted, not yet run on a device.
+- **Fixed: Check for updates offered the previous plugin version** for up to
+  five minutes after a plugin was published. Plugin manifests were read by
+  branch name through a cache that holds each path for five minutes; they are
+  now read at the commit the branch points to.
+
+### In 6.14.4-beta.1
+
+Everything below is in 6.14.4-beta.1. It came out of an end-to-end sweep of the
+server, the webapp, the Android app and the plugins: each item was reproduced
+first — by a failing test, or against a running server — and the server suite
+now runs clean on SQLite, PostgreSQL 16 and MariaDB 10.11, and under the race
+detector.
+
+### Security and access
+
+- **Fixed: the admin configuration could be read without logging in.** The
+  admin WebSocket added a connection to its broadcast list before asking for a
+  token, so a connection that never sent one received the full configuration —
+  access codes, API keys, downstream credentials — on the next save. A token is
+  now required first. The same loop could also stop for good on one failed
+  write, hanging every later save.
+- **Fixed: the search box could run SQL on MySQL and MariaDB.** Search text was
+  spliced into the statement. It is now a bound parameter, in the webapp search
+  and in `/api/v1/calls?q=`. On Postgres a `?` in the term found nothing, and on
+  every backend `%` and `_` acted as wildcards; all three are fixed with it.
+- **Fixed: an expired, over-limit or deleted access code still worked** for a
+  client that ignored the refusal. The connection limit was also off by one.
+- **Fixed: a transcript could be read by id without access to its call.**
+  Needs transcripts 1.0.13 or later.
+- **Fixed: Logout did not reach the server**, so the session stayed valid.
+- Built with Go 1.26.11, which clears two standard-library vulnerabilities.
+
+### Calls lost, or the server stopped
+
+- **Fixed: one new unit could stall ingest for seconds.** A call that taught
+  the server anything — a single unit id it had not seen — rewrote every unit
+  and talkgroup of every system while no other call was taken in: two seconds
+  on Postgres for 1,500 talkgroups and 3,000 units. Only what changed is
+  written now; the same case takes four milliseconds.
+- **Fixed on Postgres: after a group or tag was added in the admin, the next
+  one the server created itself failed, and the call carrying it was dropped.**
+- **Fixed: a plugin calling a server function from a timer with an argument
+  missing crashed the whole server.**
+- **Fixed: a file with no underscore in a DSDPlus folder crashed the server.**
+- **Fixed: saving any setting stopped every directory watch until restart**,
+  and a burst of files could end a watch for good.
+- **Fixed: the duplicate-call window was a second wide on one side and zero on
+  the other** on Postgres and MySQL, discarding real calls and keeping true
+  duplicates.
+- **Fixed: an upload with `source=-1` was dropped**, and calls created by a
+  plugin were stored without their units or frequencies.
+- **Fixed on MySQL and MariaDB: a server stopped during a migration could not
+  start again.**
+- **Changed: an upload with no usable timestamp is refused** with "no
+  datetime". It used to be stored dated year 1 and deleted by the next prune.
+
+### Configuration
+
+- **Fixed: deleting an entry and adding one in the same save kept the deleted
+  one** — including a revoked API key or access code.
+- **Fixed: a failed read of the configuration could empty it.** The next write
+  then deleted every system and talkgroup; a server with access codes became
+  open to everyone; and the admin password fell back to the default.
+- **Fixed: an API key limited to particular systems was refused during every
+  config save**, and `user-add` / `user-remove` failed once any entry was
+  scoped.
+- **Fixed: a failed save threw away the admin's unsaved edits**, pressing Enter
+  in a search box saved the whole configuration unvalidated, the bulk talkgroup
+  editor's Group and Tag menus were empty, and editing a patch's members reset
+  its ranking.
+- **Fixed: a plugin editing one system deleted every talkgroup and unit.**
+
+### Retention, search and logs
+
+- **Fixed: retention ran off the server's local clock.** A server in Sydney
+  pruned calls and logs eleven hours early.
+- **Fixed: transcripts were never deleted with their calls.** They are now
+  removed after each prune, in batches — the first prunes after upgrading will
+  clear what has accumulated.
+- **Fixed on Postgres: a restart could give a new call a deleted call's id**,
+  and with it that call's transcript.
+- **Fixed on Postgres: the transcript search index was built twice.** The
+  duplicate is dropped on the first start.
+- **Fixed on SQLite: the time-of-day filter matched nothing.**
+- **Fixed: the Logs date filter showed the wrong day** when reading newest
+  first.
+
+### Plugins
+
+- **Removed: the built-in stream overlay.** `/stream` belongs to the stream
+  plugin now; the webapp's own copy was still there and always won the address,
+  so the plugin's overlay never appeared. Layouts carry over unchanged, from
+  browser storage and from exported files. Edit with Ctrl+E on the overlay; the
+  edit button on the main screen went with the built-in page. A server without
+  the plugin has no overlay page.
+- **Fixed: Uninstall → "Remove data" removed nothing.**
+- **Fixed on MySQL and MariaDB: a plugin read a stored `false` as true**, so
+  the transcripts "don't transcribe this system" switch never took effect.
+- **Fixed on Postgres: text inside quotes in a plugin's SQL was rewritten**,
+  backticks to double quotes and `?` to a placeholder.
+- **Fixed: an auto-increment column was given no key**, and a table name too
+  long for the database was accepted and then cut off.
+- **Fixed: a plugin that failed to start left its handlers registered.**
+
+### Import and migration
+
+- **Fixed: importing a database from before 6.14 left its transcripts behind**,
+  with the per-system switches and provider settings.
+- **Fixed: a refused import had already replaced the target's transcripts.**
+
+### Android
+
+- **Fixed: the app could get stuck reconnecting** on two frames the server
+  sends. The server no longer sends them either, for installed builds.
+
+## Version 6.14.3
+
+### Migrating from the original rdio-scanner
+
+The original project stopped at v6.6.3. Everything below came out of checking
+what actually happens to a 6.6.3 install pointed at this fork — verified by
+building 6.6.3, seeding it, and upgrading it. The upgrade itself is clean:
+migrations are additive, every row and audio blob survives, the config file
+needs no edits and the admin password still works. These are the things that
+were not.
+
+- **Fixed: deleting an API key or a dirwatch entry failed on PostgreSQL.** Two
+  queries named their table in the wrong case. SQLite and MySQL fold
+  identifier case so it worked on two backends out of three; Postgres does
+  not, and the error aborted the whole admin save, persisting nothing. Only
+  the delete path spelled the names that way, so adding and editing always
+  worked — which is how it went unnoticed. Both typos are byte-identical
+  upstream. A static test now holds the whole class.
+
+- **Fixed: a large MySQL or MariaDB install could be wedged permanently by its
+  first start.** Migrations ran under the five-minute client deadline meant for
+  request paths, and building a search index on a calls table that holds every
+  audio blob does not fit in five minutes. The client gave up and the server
+  refused to start — then, because MySQL commits DDL implicitly while the
+  ledger row went unwritten, every later start failed the same way with
+  "Duplicate key name", until the operator wrote that row by hand. Migrations
+  now run on their own connection with no deadline, and the index migration is
+  tolerant of a failure rather than fatal.
+
+- **Fixed: the import discarded every setting from an upstream database.**
+  Installs older than the option split store their settings as one JSON blob,
+  and the migration that converts it was already recorded as done on the
+  target, so the blob arrived unread and branding, email, maxClients, pruneDays
+  and the rest reverted to defaults. The admin password survived — it is read
+  by exact key — which is precisely what made this look like a clean import.
+
+- **Fixed: the import left data behind.** Talkgroup patches were never copied.
+  Neither were any plugin's own tables, which is where the transcript archive
+  lives after an earlier migration moved it out of the calls table — so a
+  migrated install silently lost every transcript it had ever made. Listener
+  history went too. All of it travels now; per-call plugin rows travel with
+  `-import_calls`, since on their own they would attach old transcripts to
+  unrelated new recordings.
+
+- **Fixed: three ways the import could damage a target.** Running it from
+  inside the base directory could delete the configuration out of the file it
+  was reading, because the same-database check compared a typed path against a
+  resolved one. A target holding API keys, downstreams or dirwatches but no
+  systems read as "fresh" and was overwritten without `-import_force`. And
+  resuming calls after the target's highest id silently skipped every source
+  call when those ids belonged to the target's own recordings — it now checks
+  whether the row at that id is the same call on both sides, and says how many
+  would have been skipped.
+
+- **Fixed: a failed import could report success.** A table missing from the
+  target, a permission error or a dropped connection were all reported as
+  "0 row(s)" alongside "import complete".
+
+- **Fixed: a permanent request for downtime that would reclaim nothing.** The
+  transcript migration gated on the number of calls rather than on whether the
+  legacy columns held anything, so an install upgrading from a version that
+  predates transcripts was asked to schedule downtime on every single start.
+
+### Dependencies
+
+- **Fixed: 28 known vulnerabilities on code paths the server actually
+  reaches.** Dependabot alerts are switched off for the repository, so nothing
+  was reporting them. The standard library accounted for 17, reached through
+  ListenAndServe and the plugin tarball extractor, and included a
+  name-constraint comparison bug in crypto/x509; the toolchain is now pinned to
+  go1.26.9 in go.mod so a build uses it rather than whatever is installed. The
+  rest were golang.org/x/net (v0.60.0), golang-jwt (v4.5.2), gorilla/websocket
+  (v1.5.3) and golang.org/x/text (v0.42.0). The JWT pair is the reason this was
+  worth doing promptly: both are reachable from the token check every admin
+  request goes through. govulncheck now reports zero affected paths.
+
+## Version 6.14.2
+
+Began with one report — the server grew slower the longer it ran, and call
+search eventually timed out — and ended up repairing three unrelated causes.
+
+### Server
+
+- **Fixed: the calls table had lost its primary key.** On the affected install
+  `rdioScannerCalls` had no primary key at all, with constraint names still
+  carrying the v4 rebuild's prefix, so the likeliest story is a restore that
+  copied the rows and the column definitions but not the key. Every read of a
+  single call by id was therefore a sequential scan of the whole table: 1m7s to
+  play a call, 2m4s to forward one downstream, 1m12s for an ingest blocked
+  behind them. With several scans in flight the table was read end to end
+  repeatedly, which is why the whole server bogged down rather than one page.
+  The schema check now notices a missing primary key and rebuilds it, and
+  reports what it repaired.
+
+- **Fixed: the in-app update applied to disk and did nothing.** Applying an
+  update renamed the running binary and wrote the new one in its place, but the
+  restart re-resolved its own path afterwards — on Linux that reads
+  `/proc/self/exe`, which follows the inode — so it re-executed the binary that
+  had just been replaced. Same PID, banner reprints, no error.
+
+### Search Calls
+
+- **Fixed: the transcript filters timed out.** "Without transcript" walked the
+  calls table probing the plugin's rows once per call until it filled a page;
+  where nearly everything is transcribed, finding a hundred calls without one
+  meant examining ten thousand — around 60,600 buffer reads, which on slow
+  storage is the timeout. A date range barely helped, because the cost scaled
+  with calls walked rather than with the window. The scan is now bounded, and a
+  page that fills early costs exactly what it did before. When a bounded scan
+  stops with history still unsearched it says so: the footer reads "searched
+  back to a time" with the button relabelled "Keep searching", instead of
+  falsely claiming the results ended.
+
+- **Fixed: the search asked for an order the database could not serve**, so
+  paging sorted the whole table.
+
+- **Fixed: a text search paid for the date picker's range**, and the
+  time-of-day filter silently did nothing without a date while the panel showed
+  it as active. It now matches that slice of every day — over the last 30 days
+  when no dates are given, which the filter chip says plainly.
+
+- **Changed: picking several talkgroups is one search, not five.** The filter
+  panel no longer rebuilds every option on each click.
+
+- **Changed: cursor paging skips the row count**, which was the most expensive
+  statement in the search path and existed only to number pages that cursor
+  callers never draw.
+
+### Plugins
+
+- Plugin frontends load on the admin page, so a plugin's own settings UI
+  appears there instead of being served, listed and never run.
+- Plugins can draw outside the plugin manager, register a searchable column
+  that the search rail filters on — which is how the transcript filter is now
+  owned by the plugin rather than hardcoded — and keep slow work off their own
+  event loop.
+- An admin session survives the tab it was opened in, and a token the server
+  has stopped honouring is discarded rather than retried.
+
+### Transcripts
+
+- Pairs with transcripts 1.0.12, which records a call whose transcription
+  produced only silence as an answer rather than as nothing, so those calls
+  leave the "without transcript" list and it becomes a queue of calls genuinely
+  worth retranscribing. Forward-only: calls recorded before 1.0.12 are not
+  reclassified.
+- A retranscribe is queued instead of holding the request open, completes from
+  the push rather than the response, and transcription settings moved into the
+  system editor.
+
+## Version 6.14.1
+
+The Search Calls panel rebuilt around a standing filter rail, patches you
+declare yourself, bulk editing across talkgroups and units, and the database
+work behind a large install staying responsive.
+
+### Search Calls
+
+- **Changed: the filters live down the side, not across the top.** On a desktop
+  they stay visible while you read results, so a search can be narrowed without
+  losing your place. Talkgroups are grouped by their system, and the systems and
+  talkgroups you pick show as chips you can drop one at a time.
+
+- **New: search a date range, several systems and several talkgroups at once.**
+  Previously it was one day, one system, one talkgroup. There are presets for
+  today, the last 24 hours, this week and this month, and the range you have
+  chosen is written out rather than left for you to infer from two empty-looking
+  fields.
+
+- **Changed: results are drawn as one growing list** — no page numbers to click
+  through, and the newest calls stay where they are as more load in.
+
+- **New: a Live toggle keeps an open list up to date.** Calls received since
+  the search ran join the top of it. It holds off while you are scrolled away
+  from the top, so nothing shifts under what you are reading, and it is offered
+  only where arrivals could actually appear — a newest-first list whose date
+  range reaches the present.
+
+- **New: calls on the same talkgroup within thirty seconds of each other are
+  kept together.** One exchange reads as one exchange rather than being cut in
+  half by unrelated traffic. Nothing is labelled or headed and nothing is
+  hidden: a call moves at most eight places from where the clock would put it,
+  and calls on the same talkgroup are always in order relative to each other.
+
+### Patches
+
+- **New: tell Rdio Scanner which talkgroups carry the same conversation.** A
+  patch is a set of talkgroups on one system, defined in **Config → Patches**.
+  When a transmission arrives once per talkgroup — same audio, same timestamp —
+  only one call is kept. It plays once, reaches anyone listening to any of the
+  patch's talkgroups, shows PATCH on the display and in search with the
+  talkgroups it was actually received on, and goes downstream like any other
+  patched call.
+
+  Copies are recognised by their timestamp, independent of the duplicate
+  detection settings. Where one recorder fans a
+  transmission out to every member talkgroup the copies are the same recording
+  and carry the same time, which is the default and needs nothing configured.
+  Where separate recorders cover the members they keep their own clocks and can
+  stamp the same transmission a second or two apart — so each patch has a
+  **delay** saying how far apart its recorders run. Left at zero the timestamps
+  must match exactly, as before.
+
+  The talkgroups are listed in **display order**, and that order is the ranking:
+  the surviving call files under the highest-listed talkgroup that actually
+  received a copy, and moves up if a copy later arrives on a higher one. A
+  talkgroup never shows traffic it did not carry — so a patch that usually runs
+  on two channels but sometimes reaches a dispatch channel files under dispatch
+  exactly when dispatch heard it, and not otherwise.
+
+  The live display cannot get this right first time — the first copy is sent on
+  the moment it lands, while the others are still in flight — so the call goes
+  out at once and the display is corrected when its siblings arrive, rather than
+  every listener paying a delay on every patched call for the chance that one
+  follows. Downstreams get the finished article instead: a forward is an upload,
+  not a record the upstream can revise later, so a patched call waits out its
+  delay before being sent on.
+
+- **New: patches export and import as CSV,** from **Tools**, alongside
+  talkgroups and units. One row per patch, with the members as a list in a
+  single cell because their order is the ranking. Patches match by name within
+  their system rather than by id, since ids are local to an install; members the
+  target system does not carry are dropped, and a patch left with fewer than two
+  is skipped rather than imported inert.
+
+### Admin panel
+
+- **Changed: the admin panel is a full-width app rather than a column down the
+  middle of the screen.** Config sections are top-level tabs instead of
+  accordions inside accordions, the header and tabs stay put while the content
+  scrolls, and the landing page is a dashboard. Systems are edited in two panes
+  — the list beside the editor — with Settings, Talkgroups and Units as tabs
+  that stay put as you move between systems. Phones get a layout of their own
+  rather than a squeezed copy of the desktop one.
+
+- **New: a Restart button in the header.** Plugins load once at startup, so
+  installing, updating, enabling or disabling one only takes effect on the next
+  start. The panel said so and left you to do it by hand; now it can do it,
+  waits for the server to come back, and reloads.
+
+- **Changed: uninstalling a plugin asks once, with named buttons.** It used to
+  ask twice through browser prompts, the second answering "delete this
+  plugin's data?" with OK and Cancel — where Cancel meant keep the data and
+  carry on uninstalling. The buttons now say Keep data and Remove data.
+
+- **Fixed:** the dashboard's counters and charts follow the selected time
+  range, the hour they are currently in is no longer missing from every total,
+  and a one-hour view is drawn in five-minute steps instead of a single point.
+
+- **Fixed:** switching between systems no longer throws you back to the
+  Settings tab, and no longer leaves the editor pointed at the previous
+  system's talkgroup — where edits, Delete and Blacklist all acted on the wrong
+  system.
+
+- **Fixed:** the header no longer squashes the title on a phone. Restart shows
+  as its icon alone at phone widths, the way Logout already did, and below
+  440px the version gives way as well, so the name reads in full instead of
+  "Rdio Scann…".
+
+- **Fixed:** the statistics dashboard no longer scrolls sideways on a phone
+  with nothing out there to see. The "This Month" tile asked for an icon the
+  bundled font does not carry, and a missing icon renders as its own name —
+  336px of invisible text, pushing the page. The dashboard's tables now scroll
+  within themselves rather than shoving the page along with them.
+
+- **New: edit or delete talkgroups and units in bulk.** Ctrl-click (cmd on a
+  Mac) picks several, shift-click takes a range, and Select all takes whatever
+  the search matched. Group, tag, LED colours, delay and alert tone can then be
+  set across the lot at once, and the whole selection deleted together. A field
+  the selection does not already agree on shows empty until you set it, rather
+  than claiming one row's value stands for all of them.
+
+- **New: a CSV import asks whether to keep or replace what it matches.**
+  Importing always overwrote an id it recognised — right for a round trip
+  through a spreadsheet, wrong for a broad list dropped on top of talkgroups
+  tuned by hand. The choice is now yours, offered with the counts before
+  anything changes. **Keep matching** imports only the ids that are new;
+  **Replace matching** is the old behaviour.
+
+- **Changed: the import preview shows every row, not the first hundred,** and
+  says what each one would do — New, Replaces, or No system. The counts along
+  the top double as a filter, so in a file of thousands you can see exactly what
+  would be overwritten, or jump straight to the rows naming a system you do not
+  have.
+
+- **Fixed:** talkgroups can be reordered by dragging again, and Sort by ID
+  works again. Building the per-user view of the systems list reordered the
+  live configuration behind it, so the admin panel was editing a list that had
+  already been rearranged underneath it.
+
+### LED colours
+
+- **New: twelve LED colours instead of eight,** and an optional second colour
+  per system or talkgroup that renders as a two-piece lightbar, with a wig-wag
+  flash if you want it. Existing colours are untouched, and anything using a
+  new colour falls back to the nearest original when read by an older client.
+  The Android app renders the same lightbar.
+
+### Server
+
+- **Changed:** building from source now requires Go 1.25 or newer.
+
+- **Fixed: Ctrl+C stops the server.** Shutdown walks the plugins one at a time
+  and each may take up to ten seconds, so a server with a few plugins loaded
+  could sit there for a minute looking like it had ignored the signal — and a
+  second Ctrl+C did nothing, because nothing was listening for it any more.
+  Cleanup is now bounded, a second signal exits immediately, and a shutdown
+  that overruns says which step it was on.
+
+- **Fixed: the statistics page no longer times out on a large database.** The
+  dashboard serves the last snapshot and rebuilds in the background instead of
+  making the request wait, and where the database can group the counts itself,
+  it does.
+
+- **Fixed: a busy plugin no longer starves its own HTTP routes.** Everything a
+  plugin does shares one event loop, so slow work in it could stall the
+  plugin's own endpoints until they timed out. Slow work is now reported with
+  the name of what was doing it, plugin database reads are bounded, and a
+  request to a plugin that is too far behind is refused promptly rather than
+  held.
+
+- **Fixed:** plugins now load on MySQL and MariaDB. Reading the plugin registry
+  failed on those backends, so no plugin ever started.
+
+- **Fixed: a slow database no longer stops the server accepting listeners.**
+  Every log line was written to the database on the caller's own goroutine, and
+  accepting a connection logs two of them — so when the database stopped
+  answering promptly, the connect path sat in an INSERT and the web app would
+  not load. Log rows are now queued and written by one writer; if it falls far
+  enough behind, rows are shed and the number lost is reported. The process log
+  is written first and is unaffected.
+
+- **Fixed:** a plugin looking up a call by system, talkgroup and time now gets
+  an error after ten seconds rather than waiting indefinitely for a free
+  database connection. That wait was unbounded, and because it runs on the
+  plugin's single event loop, one lookup could hold everything else that plugin
+  does — measured at over two minutes on a saturated database.
+
+- **Fixed: the statistics dashboard no longer stalls everything else.** Its
+  rebuild fired a dozen full-table queries at once, taking most of the
+  connection pool with them, so calls being recorded and pages being loaded
+  queued behind it — a ten-second insert and a failed admin request, on a
+  database that was otherwise fine. The rebuild now runs one query at a time in
+  the background and slows its own schedule if it is expensive, so it can no
+  longer crowd out a request.
+
+- **Changed: calls are indexed for the new search.** A filtered search reads a
+  range straight out of the index instead of walking the calls table, and on
+  PostgreSQL the unfiltered total is estimated rather than counted, which is
+  where a large database used to spend seconds. The migration builds the index
+  once at startup.
+
+- **Changed: a slow query is now logged with the statement that was slow** and
+  with what the connection pool was doing at the time — how many connections
+  were in use and how long anything had been waiting for one. A slow-query line
+  on its own could not tell a slow statement apart from a healthy statement
+  stuck behind something else.
+
+---
+
+## Version 6.14.0
+
+
 ### Transcription has moved into a plugin
 
 **Read this before upgrading if you use transcription.**
@@ -81,13 +672,7 @@ Nothing changes in the Android app.
   See the [plugin documentation](https://github.com/AkumasCoffin/rdio-scanner-plugins)
   for how to write one.
 
-### Server
-
-- **Changed:** building from source now requires Go 1.25 or newer.
-
 ---
-
-## Released
 
 ## Version 6.13.5
 
@@ -203,7 +788,9 @@ an HTTP 500 and lost the changes.
   and resume after the highest id already present, preserving call ids so share
   links keep working. Timestamps are re-parsed and booleans converted, since
   SQLite stores the former as text in its own layout and the latter as 0/1
-  integers — both of which PostgreSQL rejects outright.
+  integers — both of which PostgreSQL rejects outright. (Scope corrected later: as
+  shipped here it left patches, listener history and every plugin's tables
+  behind. See Unreleased.)
 
 - **Fixed: one unresponsive listener could wedge the whole server.** Calls
   stopped being broadcast *and* stopped being ingested, while the admin page

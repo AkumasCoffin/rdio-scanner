@@ -171,7 +171,8 @@ func (tags *Tags) Read(db *Database) error {
 	tags.mutex.Lock()
 	defer tags.mutex.Unlock()
 
-	tags.List = []*Tag{}
+	// Built aside and swapped in on success: see Groups.Read.
+	list := []*Tag{}
 
 	formatError := func(err error) error {
 		return fmt.Errorf("tags read: %v", err)
@@ -192,7 +193,11 @@ func (tags *Tags) Read(db *Database) error {
 			tag.Id = uint(id.Float64)
 		}
 
-		tags.List = append(tags.List, tag)
+		list = append(list, tag)
+	}
+
+	if err == nil {
+		err = rows.Err()
 	}
 
 	rows.Close()
@@ -200,6 +205,8 @@ func (tags *Tags) Read(db *Database) error {
 	if err != nil {
 		return formatError(err)
 	}
+
+	tags.List = list
 
 	return nil
 }
@@ -230,7 +237,8 @@ func (tags *Tags) Write(db *Database) error {
 		}
 		remove := true
 		for _, tag := range tags.List {
-			if tag.Id == nil || tag.Id == rowId {
+			// See Accesses.Write: a new entry must not keep every old row.
+			if tag.Id == rowId {
 				remove = false
 				break
 			}
@@ -266,7 +274,7 @@ func (tags *Tags) Write(db *Database) error {
 		if count == 0 {
 			idVal, hasId := tag.Id.(uint)
 			if db.Config.DbType == DbTypePostgres && (!hasId || idVal == 0) {
-				_, err = db.Exec("insert into `rdioScannerTags` (`label`) values (?)", tag.Label)
+				err = db.ExecInsert("rdioScannerTags", "_id", "insert into `rdioScannerTags` (`label`) values (?)", tag.Label)
 			} else {
 				_, err = db.Exec("insert into `rdioScannerTags` (`_id`, `label`) values (?, ?)", tag.Id, tag.Label)
 			}

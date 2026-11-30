@@ -16,11 +16,15 @@
 package main
 
 import (
+	"crypto/sha1"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // pluginConfigTableName is the per-plugin settings table every plugin gets,
@@ -201,13 +205,39 @@ func leadingKeyword(query string) string {
 	return strings.ToLower(m[1])
 }
 
+// pluginSyncDbTimeout bounds a database call made synchronously from a
+// plugin's event loop.
+//
+// Separate from statementTimeout, and far shorter, because the two are
+// answering different questions. statementTimeout asks how long a statement
+// may legitimately take; this asks how long one plugin may stop answering
+// everything else it does. Five minutes is a reasonable answer to the first
+// and an absurd one to the second — a loop that should be held for
+// milliseconds was allowed to be held for three hundred seconds, and in
+// production it was, repeatedly.
+//
+// The async variants keep the full statementTimeout: they are not on the loop,
+// so a slow statement there costs only itself.
+const pluginSyncDbTimeout = 10 * time.Second
+
 // Query runs a statement that returns rows.
 //
 // A write sent here would run but return nothing, which looks like a query that
 // found no rows rather than a mistake — so it is rejected with an explanation
 // instead. That is a guard against confusion, not against capability: the same
 // statement works through Exec.
+// Query runs off the loop, with the full statement timeout.
 func (pluginDb *PluginDb) Query(query string, args []any) ([]map[string]any, error) {
+	return pluginDb.query(query, args, statementTimeout)
+}
+
+// QuerySync is Query from the event loop, bounded so a wait for a connection
+// cannot take the whole plugin with it.
+func (pluginDb *PluginDb) QuerySync(query string, args []any) ([]map[string]any, error) {
+	return pluginDb.query(query, args, pluginSyncDbTimeout)
+}
+
+func (pluginDb *PluginDb) query(query string, args []any, timeout time.Duration) ([]map[string]any, error) {
 	if keyword := leadingKeyword(query); keyword != "" && !pluginQueryStatements[keyword] {
 		return nil, fmt.Errorf("%s returns no rows; use rdio.db.exec for it", strings.ToUpper(keyword))
 	}
@@ -217,7 +247,22 @@ func (pluginDb *PluginDb) Query(query string, args []any) ([]map[string]any, err
 		return nil, err
 	}
 
-	rows, err := pluginDb.database.Query(rewritten, args...)
+	// Bounded, unlike the bare Query most of the server uses.
+	//
+	// rdio.db.query is synchronous on the plugin's event loop, and that loop is
+	// shared by everything the plugin does — its routes, its observers, its
+	// timers. An unbounded wait for a pooled connection therefore does not
+	// stall one query, it stalls the whole plugin, and no watchdog can help:
+	// goja can only interrupt at a JS instruction boundary, and this is a Go
+	// call that has not returned. An error the plugin can catch is a far better
+	// outcome than a runtime that has silently stopped answering.
+	//
+	// Safe to cancel on return because the rows are fully drained below and
+	// never handed to a caller.
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	rows, err := pluginDb.database.QueryContext(ctx, rewritten, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -226,6 +271,16 @@ func (pluginDb *PluginDb) Query(query string, args []any) ([]map[string]any, err
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, err
+	}
+
+	// The declared type of each column, for normalizePluginValue. Best effort:
+	// a driver that cannot say leaves the names empty and the values are
+	// handed over as before.
+	databaseTypes := make([]string, len(columns))
+	if types, err := rows.ColumnTypes(); err == nil && len(types) == len(columns) {
+		for i, columnType := range types {
+			databaseTypes[i] = columnType.DatabaseTypeName()
+		}
 	}
 
 	results := []map[string]any{}
@@ -250,7 +305,7 @@ func (pluginDb *PluginDb) Query(query string, args []any) ([]map[string]any, err
 
 		row := map[string]any{}
 		for i, name := range columns {
-			row[name] = normalizePluginValue(*(holders[i].(*any)))
+			row[name] = normalizePluginValue(*(holders[i].(*any)), databaseTypes[i])
 		}
 		results = append(results, row)
 	}
@@ -264,12 +319,22 @@ func (pluginDb *PluginDb) Query(query string, args []any) ([]map[string]any, err
 // creates them, namespaces them, and knows to remove them on purge — but a
 // plugin that needs to build schema at runtime is not stopped from doing so.
 func (pluginDb *PluginDb) Exec(query string, args []any) (int64, error) {
+	return pluginDb.exec(query, args, statementTimeout)
+}
+
+// ExecSync is Exec from the event loop, bounded for the same reason QuerySync
+// is: a write waiting on a busy pool must not become the plugin waiting.
+func (pluginDb *PluginDb) ExecSync(query string, args []any) (int64, error) {
+	return pluginDb.exec(query, args, pluginSyncDbTimeout)
+}
+
+func (pluginDb *PluginDb) exec(query string, args []any, timeout time.Duration) (int64, error) {
 	rewritten, err := pluginDb.rewrite(query)
 	if err != nil {
 		return 0, err
 	}
 
-	result, err := pluginDb.database.Exec(rewritten, args...)
+	result, err := pluginDb.database.ExecTimeout(timeout, rewritten, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -288,13 +353,35 @@ func (pluginDb *PluginDb) Exec(query string, args []any) (int64, error) {
 // JavaScript runtime can use directly. The main offender is []byte, which every
 // backend uses for text in at least some situations and which would otherwise
 // reach a plugin as an array of numbers.
-func normalizePluginValue(v any) any {
-	switch t := v.(type) {
-	case []byte:
-		return string(t)
-	default:
+//
+// It is also what MySQL and MariaDB use for numbers, some of the time. A query
+// with no arguments goes out as plain text and every column comes back as
+// text, integers and booleans included; the same query with an argument is
+// prepared and comes back typed. Turning all of it into strings meant a
+// boolean column holding 0 reached the plugin as "0" — which JavaScript
+// counts as true — so a switch read with no arguments could never be seen
+// off, and the same read with one argument behaved. databaseType is the
+// column's declared type, which is what settles it: bytes in a numeric column
+// are a number.
+func normalizePluginValue(v any, databaseType string) any {
+	raw, ok := v.([]byte)
+	if !ok {
 		return v
 	}
+
+	switch strings.TrimPrefix(strings.ToUpper(databaseType), "UNSIGNED ") {
+	case "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT", "YEAR":
+		if n, err := strconv.ParseInt(string(raw), 10, 64); err == nil {
+			return n
+		}
+
+	case "DECIMAL", "NUMERIC", "FLOAT", "DOUBLE", "REAL":
+		if f, err := strconv.ParseFloat(string(raw), 64); err == nil {
+			return f
+		}
+	}
+
+	return string(raw)
 }
 
 // --- schema creation ------------------------------------------------------
@@ -375,7 +462,14 @@ func pluginColumnSql(db *Database, column *PluginColumn, singlePrimaryKey bool) 
 
 	// A single-column primary key that isn't auto-increment can be declared
 	// inline; composite keys need the table-level constraint instead.
-	if column.PrimaryKey && singlePrimaryKey && !column.AutoIncrement && db.Config.DbType != DbTypeSqlite {
+	//
+	// Auto-increment columns included. They were left out here, and the
+	// table-level constraint is only written for composite keys, so on
+	// Postgres an auto-increment "primary key" was a bare serial with no key
+	// at all — two rows could share an id — and on MySQL and MariaDB the
+	// table could not be created, because they require an auto column to be
+	// a key. SQLite never reaches this: its form returned above.
+	if column.PrimaryKey && singlePrimaryKey && db.Config.DbType != DbTypeSqlite {
 		sqlText += " primary key"
 	}
 
@@ -469,9 +563,18 @@ func pluginTableSql(db *Database, manifest *PluginManifest, table *PluginTable) 
 		// Index names share the table's namespace so two plugins can declare
 		// the same column name without colliding on Postgres, where index
 		// names are database-wide rather than per-table.
+		//
+		// MySQL has no IF NOT EXISTS on CREATE INDEX — MariaDB does, MySQL 8
+		// rejects it — so it is left off there and CreatePluginSchema
+		// forgives the "already exists" that a second run produces.
+		ifNotExists := "if not exists "
+		if db.Config.DbType == DbTypeMysql || db.Config.DbType == DbTypeMariadb {
+			ifNotExists = ""
+		}
+
 		indexes = append(indexes, fmt.Sprintf(
-			"create index if not exists `%s_%s_idx` on `%s` (`%s`)",
-			name, column.Name, name, column.Name,
+			"create index %s`%s` on `%s` (`%s`)",
+			ifNotExists, pluginIndexName(name, column.Name), name, column.Name,
 		))
 	}
 
@@ -531,11 +634,35 @@ func CreatePluginSchema(db *Database, manifest *PluginManifest) error {
 
 	for _, query := range indexes {
 		if _, err := db.Exec(query); err != nil {
+			// An index that is already there, on the backends that cannot be
+			// asked to check first.
+			if db.alreadyApplied(err) {
+				continue
+			}
 			return fmt.Errorf("%v while doing %s", err, query)
 		}
 	}
 
 	return nil
+}
+
+// pluginIndexName names the index on one column of a plugin table.
+//
+// "<table>_<column>_idx" where that fits in the 63 bytes Postgres allows an
+// identifier — which is what every index made so far is called, so nothing
+// existing is renamed. Longer than that, Postgres would cut the name off
+// without a word and two indexes on one table could be cut to the same name,
+// the second then silently never created; MySQL refuses outright at 64. Those
+// get the front of the name and a hash of the whole of it instead.
+func pluginIndexName(table string, column string) string {
+	name := fmt.Sprintf("%s_%s_idx", table, column)
+	if len(name) <= pluginIdentifierLimit {
+		return name
+	}
+
+	sum := sha1.Sum([]byte(name))
+
+	return fmt.Sprintf("%s_%x_idx", name[:pluginIdentifierLimit-13], sum[:4])
 }
 
 // addMissingPluginColumns adds manifest columns that the live table does not

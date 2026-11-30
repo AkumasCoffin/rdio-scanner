@@ -107,13 +107,31 @@ func assetForPlatform(r githubRelease) *githubAsset {
 			continue
 		}
 		switch {
+		// Archives: the updater swaps the file in directly and cannot unpack.
 		case strings.HasSuffix(name, ".zip"),
 			strings.HasSuffix(name, ".apk"),
 			strings.HasSuffix(name, ".gz"),
 			strings.HasSuffix(name, ".tar"),
 			strings.HasSuffix(name, ".tgz"),
 			strings.HasSuffix(name, ".bz2"),
-			strings.HasSuffix(name, ".xz"):
+			strings.HasSuffix(name, ".xz"),
+
+			// Things published *beside* a binary rather than instead of one.
+			// The match above is a substring, so a checksum or signature named
+			// after the same platform matches just as well as the binary does —
+			// and being earlier in the release would win. Staging one would
+			// pass the size check, replace the server with a text file, and
+			// only fail at the exec.
+			strings.HasSuffix(name, ".sha256"),
+			strings.HasSuffix(name, ".sha512"),
+			strings.HasSuffix(name, ".md5"),
+			strings.HasSuffix(name, ".sig"),
+			strings.HasSuffix(name, ".asc"),
+			strings.HasSuffix(name, ".pem"),
+			strings.HasSuffix(name, ".txt"),
+			strings.HasSuffix(name, ".json"),
+			strings.HasSuffix(name, ".deb"),
+			strings.HasSuffix(name, ".rpm"):
 			continue
 		}
 		return &r.Assets[i]
@@ -129,7 +147,7 @@ func fetchReleases(owner, repo string) ([]githubRelease, error) {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "rdio-scanner")
+	req.Header.Set("User-Agent", "Rdio-Scanner")
 	res, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
 	if err != nil {
 		return nil, err
@@ -329,7 +347,7 @@ func downloadTo(rawUrl, dst string, expectedSize int64) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "rdio-scanner")
+	req.Header.Set("User-Agent", "Rdio-Scanner")
 	res, err := (&http.Client{Timeout: 10 * time.Minute}).Do(req)
 	if err != nil {
 		return err
@@ -560,6 +578,38 @@ func (admin *Admin) UpdateCancelHandler(w http.ResponseWriter, r *http.Request) 
 	writeJson(w, map[string]any{"ok": true})
 }
 
+// RestartHandler (POST /api/admin/restart) restarts the server on the same
+// binary.
+//
+// Plugins are loaded once at startup, so installing, updating, enabling or
+// disabling one is only half done until the server comes back. The admin panel
+// said so and then left the operator to go and do it by hand — on a hosted
+// instance, possibly without a shell to do it from.
+func (admin *Admin) RestartHandler(w http.ResponseWriter, r *http.Request) {
+	if !admin.ValidateToken(admin.GetAuthorization(r)) {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	admin.Controller.Logs.LogEvent(LogLevelWarn, "admin: restarting on request")
+
+	writeJson(w, map[string]any{"ok": true, "restarting": true})
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+
+	// After the response is on the wire, so the browser is told what is about
+	// to happen rather than meeting a dropped connection and guessing.
+	go func() {
+		time.Sleep(750 * time.Millisecond)
+		admin.Controller.Restart()
+	}()
+}
+
 // UpdateApplyHandler (POST /api/admin/update/apply) swaps the staged
 // <exe>.pending into place (backing up the running binary as <exe>.old) and
 // restarts the server so the new binary takes over.
@@ -603,9 +653,17 @@ func (admin *Admin) UpdateApplyHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Give the response a moment to flush to the client, then restart into the
-	// freshly-swapped binary (platform-specific — see update_unix/windows.go).
+	// freshly-swapped binary. Through Restart rather than restartSelf directly,
+	// so the binary swap gets the same clean shutdown a plain restart does —
+	// re-executing on the spot skipped plugin shutdown handlers and dropped the
+	// database mid-connection.
+	//
+	// exe is passed explicitly because it was resolved *before* the rename
+	// above. Letting Restart look it up again would hand back <exe>.old, since
+	// /proc/self/exe follows the inode this process was started from — and the
+	// update would apply to disk and then boot the version it replaced.
 	go func() {
 		time.Sleep(750 * time.Millisecond)
-		restartSelf(exe)
+		admin.Controller.Restart(exe)
 	}()
 }

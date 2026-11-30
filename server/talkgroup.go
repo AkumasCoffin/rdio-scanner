@@ -31,13 +31,64 @@ type Talkgroup struct {
 	Id         uint   `json:"id"`
 	Label      string `json:"label"`
 	Led        any    `json:"led"`
+	Led2       any    `json:"led2"`
 	Name       string `json:"name"`
 	Order      uint   `json:"order"`
 	TagId      uint   `json:"tagId"`
 	Delay      uint   `json:"delay"`
 	Alert      string `json:"alert"`
 	tag        string
+
+	// stored is what this talkgroup looked like when it was last read from
+	// the database: see Units.Write.
+	stored string
 }
+
+// signature is every stored field of the talkgroup, as text, for telling
+// whether it has changed since it was read.
+//
+// The optional fields are compared by what they mean, not by how they are
+// held: a frequency of zero and no frequency are the same stored value, as are
+// an empty LED and none. A talkgroup read from the table and the same one sent
+// back by the admin form differ in exactly those ways and in nothing else.
+func (talkgroup *Talkgroup) signature() string {
+	return fmt.Sprintf("%s\x00%d\x00%d\x00%s\x00%s\x00%s\x00%s\x00%d\x00%d\x00%d\x00%s",
+		signatureOptional(talkgroup.Frequency), talkgroup.GroupId, talkgroup.Id, talkgroup.Label,
+		signatureOptional(talkgroup.Led), signatureOptional(talkgroup.Led2),
+		talkgroup.Name, talkgroup.Order, talkgroup.TagId, talkgroup.Delay, talkgroup.Alert)
+}
+
+// signatureOptional renders an optional column for a signature: nothing for
+// unset, zero or empty, the value otherwise.
+func signatureOptional(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case uint:
+		if x == 0 {
+			return ""
+		}
+	case int:
+		if x == 0 {
+			return ""
+		}
+	case float64:
+		if x == 0 {
+			return ""
+		}
+	}
+
+	return fmt.Sprintf("%v", v)
+}
+
+// configWriteBulkThreshold is how many changed rows make it worth reading the
+// stored rows back before writing. See Units.Write.
+const configWriteBulkThreshold = 32
+
+// configInsertBatch is how many rows go into one insert statement.
+const configInsertBatch = 200
 
 func (talkgroup *Talkgroup) FromMap(m map[string]any) *Talkgroup {
 
@@ -66,6 +117,11 @@ func (talkgroup *Talkgroup) FromMap(m map[string]any) *Talkgroup {
 	switch v := m["led"].(type) {
 	case string:
 		talkgroup.Led = v
+	}
+
+	switch v := m["led2"].(type) {
+	case string:
+		talkgroup.Led2 = v
 	}
 
 	switch v := m["name"].(type) {
@@ -157,27 +213,29 @@ func (talkgroups *Talkgroups) Read(db *Database, systemId uint) error {
 		err       error
 		frequency sql.NullFloat64
 		led       sql.NullString
+		led2      sql.NullString
 		rows      *sql.Rows
 	)
 
 	talkgroups.mutex.Lock()
 	defer talkgroups.mutex.Unlock()
 
-	talkgroups.List = []*Talkgroup{}
+	// Built aside and swapped in on success: see Groups.Read.
+	list := []*Talkgroup{}
 
 	formatError := func(err error) error {
 		return fmt.Errorf("talkgroups.read: %v", err)
 	}
 
 	var alert sql.NullString
-	if rows, err = db.Query("select `frequency`, `groupId`, `id`, `label`, `led`, `name`, `order`, `tagId`, `delay`, `alert` from `rdioScannerTalkgroups` where `systemId` = ?", systemId); err != nil {
+	if rows, err = db.Query("select `frequency`, `groupId`, `id`, `label`, `led`, `led2`, `name`, `order`, `tagId`, `delay`, `alert` from `rdioScannerTalkgroups` where `systemId` = ?", systemId); err != nil {
 		return formatError(err)
 	}
 
 	for rows.Next() {
 		talkgroup := &Talkgroup{}
 
-		if err = rows.Scan(&frequency, &talkgroup.GroupId, &talkgroup.Id, &talkgroup.Label, &led, &talkgroup.Name, &talkgroup.Order, &talkgroup.TagId, &talkgroup.Delay, &alert); err != nil {
+		if err = rows.Scan(&frequency, &talkgroup.GroupId, &talkgroup.Id, &talkgroup.Label, &led, &led2, &talkgroup.Name, &talkgroup.Order, &talkgroup.TagId, &talkgroup.Delay, &alert); err != nil {
 			break
 		}
 
@@ -193,7 +251,15 @@ func (talkgroups *Talkgroups) Read(db *Database, systemId uint) error {
 			talkgroup.Led = led.String
 		}
 
-		talkgroups.List = append(talkgroups.List, talkgroup)
+		if led2.Valid && len(led2.String) > 0 {
+			talkgroup.Led2 = led2.String
+		}
+
+		list = append(list, talkgroup)
+	}
+
+	if err == nil {
+		err = rows.Err()
 	}
 
 	rows.Close()
@@ -202,19 +268,24 @@ func (talkgroups *Talkgroups) Read(db *Database, systemId uint) error {
 		return formatError(err)
 	}
 
-	sort.Slice(talkgroups.List, func(i int, j int) bool {
-		return talkgroups.List[i].Order < talkgroups.List[j].Order
+	sort.Slice(list, func(i int, j int) bool {
+		return list[i].Order < list[j].Order
 	})
+
+	for _, talkgroup := range list {
+		talkgroup.stored = talkgroup.signature()
+	}
+
+	talkgroups.List = list
 
 	return nil
 }
 
 func (talkgroups *Talkgroups) Write(db *Database, systemId uint) error {
 	var (
-		count uint
-		err   error
-		ids   = []uint{}
-		rows  *sql.Rows
+		err  error
+		ids  = []uint{}
+		rows *sql.Rows
 	)
 
 	talkgroups.mutex.Lock()
@@ -228,19 +299,20 @@ func (talkgroups *Talkgroups) Write(db *Database, systemId uint) error {
 		return formatError(err)
 	}
 
+	listed := make(map[uint]bool, len(talkgroups.List))
+	for _, talkgroup := range talkgroups.List {
+		listed[talkgroup.Id] = true
+	}
+
+	present := map[uint]bool{}
+
 	for rows.Next() {
 		var id uint
 		if err = rows.Scan(&id); err != nil {
 			break
 		}
-		remove := true
-		for _, talkgroup := range talkgroups.List {
-			if talkgroup.Id == id {
-				remove = false
-				break
-			}
-		}
-		if remove {
+		present[id] = true
+		if !listed[id] {
 			ids = append(ids, id)
 		}
 	}
@@ -263,26 +335,135 @@ func (talkgroups *Talkgroups) Write(db *Database, systemId uint) error {
 		}
 	}
 
+	// See Units.Write: the same three steps, for the same reasons.
+	dirty := []*Talkgroup{}
+
 	for _, talkgroup := range talkgroups.List {
-		if err = db.QueryRow("select count(*) from `rdioScannerTalkgroups` where `id` = ? and `systemId` = ?", talkgroup.Id, systemId).Scan(&count); err != nil {
-			break
+		if talkgroup.stored != "" && talkgroup.stored == talkgroup.signature() && present[talkgroup.Id] {
+			continue
 		}
 
-		if count == 0 {
-			if _, err = db.Exec("insert into `rdioScannerTalkgroups` (`frequency`, `groupId`, `id`, `label`, `led`, `name`, `order`, `systemId`, `tagId`, `delay`, `alert`) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", talkgroup.Frequency, talkgroup.GroupId, talkgroup.Id, talkgroup.Label, talkgroup.Led, talkgroup.Name, talkgroup.Order, systemId, talkgroup.TagId, talkgroup.Delay, talkgroup.Alert); err != nil {
+		dirty = append(dirty, talkgroup)
+	}
+
+	if len(dirty) == 0 {
+		return nil
+	}
+
+	held := map[uint]string{}
+
+	if len(dirty) > configWriteBulkThreshold {
+		var (
+			alert     sql.NullString
+			frequency sql.NullFloat64
+			led       sql.NullString
+			led2      sql.NullString
+		)
+
+		if rows, err = db.Query("select `frequency`, `groupId`, `id`, `label`, `led`, `led2`, `name`, `order`, `tagId`, `delay`, `alert` from `rdioScannerTalkgroups` where `systemId` = ?", systemId); err != nil {
+			return formatError(err)
+		}
+
+		for rows.Next() {
+			row := &Talkgroup{}
+
+			if err = rows.Scan(&frequency, &row.GroupId, &row.Id, &row.Label, &led, &led2, &row.Name, &row.Order, &row.TagId, &row.Delay, &alert); err != nil {
 				break
 			}
 
-		} else if _, err = db.Exec("update `rdioScannerTalkgroups` set `frequency` = ?, `groupId` = ?, `label` = ?, `led` = ?, `name` = ?, `order` = ?, `tagId` = ?, `delay` = ?, `alert` = ? where `id` = ? and `systemId` = ?", talkgroup.Frequency, talkgroup.GroupId, talkgroup.Label, talkgroup.Led, talkgroup.Name, talkgroup.Order, talkgroup.TagId, talkgroup.Delay, talkgroup.Alert, talkgroup.Id, systemId); err != nil {
-			break
+			if alert.Valid {
+				row.Alert = alert.String
+			}
+
+			if frequency.Valid && frequency.Float64 > 0 {
+				row.Frequency = uint(frequency.Float64)
+			}
+
+			if led.Valid {
+				row.Led = led.String
+			}
+
+			if led2.Valid {
+				row.Led2 = led2.String
+			}
+
+			held[row.Id] = row.signature()
+		}
+
+		if err == nil {
+			err = rows.Err()
+		}
+
+		rows.Close()
+
+		if err != nil {
+			return formatError(err)
 		}
 	}
 
-	if err != nil {
-		return formatError(err)
+	inserts := []*Talkgroup{}
+	queued := map[uint]int{}
+
+	for _, talkgroup := range dirty {
+		if !present[talkgroup.Id] {
+			// The same id listed twice: the later one wins, as it did when
+			// the second was written over the first.
+			if at, ok := queued[talkgroup.Id]; ok {
+				inserts[at] = talkgroup
+			} else {
+				queued[talkgroup.Id] = len(inserts)
+				inserts = append(inserts, talkgroup)
+			}
+
+			continue
+		}
+
+		if signature, ok := held[talkgroup.Id]; ok && signature == talkgroup.signature() {
+			continue
+		}
+
+		if _, err = db.Exec("update `rdioScannerTalkgroups` set `frequency` = ?, `groupId` = ?, `label` = ?, `led` = ?, `led2` = ?, `name` = ?, `order` = ?, `tagId` = ?, `delay` = ?, `alert` = ? where `id` = ? and `systemId` = ?", talkgroup.Frequency, talkgroup.GroupId, talkgroup.Label, talkgroup.Led, talkgroup.Led2, talkgroup.Name, talkgroup.Order, talkgroup.TagId, talkgroup.Delay, talkgroup.Alert, talkgroup.Id, systemId); err != nil {
+			return formatError(err)
+		}
+	}
+
+	for start := 0; start < len(inserts); start += configInsertBatch {
+		end := start + configInsertBatch
+		if end > len(inserts) {
+			end = len(inserts)
+		}
+
+		marks := make([]string, 0, end-start)
+		args := make([]any, 0, (end-start)*12)
+
+		for _, talkgroup := range inserts[start:end] {
+			marks = append(marks, "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+			args = append(args, talkgroup.Frequency, talkgroup.GroupId, talkgroup.Id, talkgroup.Label, talkgroup.Led, talkgroup.Led2, talkgroup.Name, talkgroup.Order, systemId, talkgroup.TagId, talkgroup.Delay, talkgroup.Alert)
+		}
+
+		if _, err = db.Exec("insert into `rdioScannerTalkgroups` (`frequency`, `groupId`, `id`, `label`, `led`, `led2`, `name`, `order`, `systemId`, `tagId`, `delay`, `alert`) values "+strings.Join(marks, ", "), args...); err != nil {
+			return formatError(err)
+		}
 	}
 
 	return nil
 }
 
 type TalkgroupsMap []TalkgroupMap
+
+// MarshalJSON renders the talkgroups as the list they are.
+//
+// Without it a system encodes as `"talkgroups": {"List": [...]}`, which is
+// the struct, not the data — and that is what plugins were handed through
+// rdio.models.systems. Worse than unreadable: the model's set and remove
+// encode the systems, change one, and decode them back, and decoding only
+// accepts a list. Every system came back with no talkgroups, the write that
+// followed deleted the rows, and one plugin adding one system emptied the
+// talkgroup and unit tables for the whole server.
+func (talkgroups *Talkgroups) MarshalJSON() ([]byte, error) {
+	if talkgroups == nil || talkgroups.List == nil {
+		return []byte("[]"), nil
+	}
+
+	return json.Marshal(talkgroups.List)
+}

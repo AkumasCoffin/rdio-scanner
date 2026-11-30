@@ -26,7 +26,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"strconv"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -104,12 +104,15 @@ func NewPluginStore(controller *Controller) *PluginStore {
 	}
 }
 
-func (store *PluginStore) cached(key string, fetch func() (any, error)) (any, error) {
+// fresh skips the cached entry and refetches. The stale-on-error fallback
+// below still applies: asking for fresh data is not a reason to answer with
+// nothing when GitHub is briefly unreachable.
+func (store *PluginStore) cached(key string, fresh bool, fetch func() (any, error)) (any, error) {
 	store.mutex.Lock()
 	entry, ok := store.cache[key]
 	store.mutex.Unlock()
 
-	if ok && time.Since(entry.fetched) < pluginStoreCacheTTL {
+	if ok && !fresh && time.Since(entry.fetched) < pluginStoreCacheTTL {
 		return entry.value, nil
 	}
 
@@ -246,7 +249,7 @@ func (store *PluginStore) githubRequest(repo *PluginRepo, rawUrl string) (*http.
 	}
 
 	request.Header.Set("Accept", "application/vnd.github+json")
-	request.Header.Set("User-Agent", "rdio-scanner")
+	request.Header.Set("User-Agent", "Rdio-Scanner")
 
 	if repo != nil && strings.TrimSpace(repo.Token) != "" {
 		request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(repo.Token))
@@ -286,7 +289,7 @@ func (store *PluginStore) Branches(rawUrl string) ([]string, error) {
 		return nil, err
 	}
 
-	value, err := store.cached("branches:"+owner+"/"+name, func() (any, error) {
+	value, err := store.cached("branches:"+owner+"/"+name, false, func() (any, error) {
 		api := fmt.Sprintf("https://api.github.com/repos/%s/%s/branches?per_page=100",
 			url.PathEscape(owner), url.PathEscape(name))
 
@@ -338,12 +341,55 @@ type AvailablePlugin struct {
 	UpdateAvailable bool `json:"updateAvailable"`
 }
 
+// branchCommit resolves a branch to the commit it currently points at, or
+// returns "" if GitHub would not say — in which case the caller falls back to
+// the branch name and accepts whatever the CDN has.
+//
+// The branch is asked for, not the commit. The commit endpoint answers with
+// every file the commit touched and a patch for each, so its size follows the
+// commit's: a release that adds a bundled library can run past any sensible
+// read limit, the decode fails, and the lookup gives up on exactly the pushes
+// it exists for. A branch's answer is a few kilobytes whatever was pushed. It
+// also cannot be taken for a tag of the same name.
+func (store *PluginStore) branchCommit(repo *PluginRepo, owner string, name string, branch string) string {
+	endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/branches/%s",
+		url.PathEscape(owner), url.PathEscape(name), escapeBranch(branch))
+
+	response, err := store.githubRequest(repo, endpoint)
+	if err != nil {
+		return ""
+	}
+	defer response.Body.Close()
+
+	var answer struct {
+		Commit struct {
+			Sha string `json:"sha"`
+		} `json:"commit"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&answer); err != nil {
+		return ""
+	}
+
+	// Only ever a hex digest: it goes into a URL.
+	if !pluginCommitSha.MatchString(answer.Commit.Sha) {
+		return ""
+	}
+
+	return answer.Commit.Sha
+}
+
+// pluginCommitSha is a git object name: 40 hex characters, or 64 for SHA-256
+// repositories.
+var pluginCommitSha = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
 // Available lists the plugins a repository offers on a given branch.
 //
-// fresh defeats caching all the way down, including GitHub's own CDN in front
-// of raw.githubusercontent.com. Without that last part, pressing Refresh
-// straight after pushing a plugin still shows the old manifest for several
-// minutes, which reads as the button not working.
+// fresh defeats caching all the way down: this store's own listing cache, and
+// GitHub's CDN in front of raw.githubusercontent.com. Both matter. The CDN was
+// handled first and the local cache was left in, so Check for updates went on
+// answering from a listing up to pluginStoreCacheTTL old — pressing it straight
+// after publishing a new version reported "latest" against the previous one,
+// which reads as the button not working, which is exactly what it was.
 func (store *PluginStore) Available(rawUrl string, branch string, fresh bool) ([]*AvailablePlugin, error) {
 	repo, err := store.findRepo(rawUrl)
 	if err != nil {
@@ -361,7 +407,7 @@ func (store *PluginStore) Available(rawUrl string, branch string, fresh bool) ([
 
 	cacheKey := fmt.Sprintf("available:%s/%s@%s", owner, name, branch)
 
-	value, err := store.cached(cacheKey, func() (any, error) {
+	value, err := store.cached(cacheKey, fresh, func() (any, error) {
 		listing := fmt.Sprintf("https://api.github.com/repos/%s/%s/contents/plugins?ref=%s",
 			url.PathEscape(owner), url.PathEscape(name), url.QueryEscape(branch))
 
@@ -378,6 +424,23 @@ func (store *PluginStore) Available(rawUrl string, branch string, fresh bool) ([
 
 		manifests := []*PluginManifest{}
 
+		// Which commit the branch is on, asked of the API, which answers
+		// from the repository and not from a cache.
+		//
+		// The manifests come from raw.githubusercontent.com, whose CDN holds
+		// each path for five minutes. Addressed by branch name, that is five
+		// minutes during which a manifest just pushed is still served as the
+		// old one — so Check for updates, pressed straight after publishing,
+		// reported the previous version and called it the latest. A query
+		// string was added to get round it and does not: the CDN ignores it,
+		// and a URL nobody has ever requested comes back as a cache hit.
+		// Addressed by commit, the content can never be stale, because that
+		// URL has only ever meant one thing.
+		ref := escapeBranch(branch)
+		if commit := store.branchCommit(repo, owner, name, branch); commit != "" {
+			ref = commit
+		}
+
 		for _, entry := range contents {
 			if entry.Type != "dir" {
 				continue
@@ -387,12 +450,8 @@ func (store *PluginStore) Available(rawUrl string, branch string, fresh bool) ([
 			// the same way, and one plugin's broken manifest shouldn't stop the
 			// rest of the listing.
 			raw := fmt.Sprintf("https://raw.githubusercontent.com/%s/%s/%s/plugins/%s/%s",
-				url.PathEscape(owner), url.PathEscape(name), escapeBranch(branch),
+				url.PathEscape(owner), url.PathEscape(name), ref,
 				url.PathEscape(entry.Name), PluginManifestName)
-
-			if fresh {
-				raw += "?rdio-refresh=" + strconv.FormatInt(time.Now().UnixNano(), 36)
-			}
 
 			manifestResponse, err := store.githubRequest(repo, raw)
 			if err != nil {

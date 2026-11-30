@@ -34,6 +34,35 @@ object RdioPalette {
     val Cyan = Color(0xFF06B6D4)
     val Magenta = Color(0xFFA855F7)
     val White = Color(0xFFF9FAFB)
+
+    // Extended LED set (#10) — kept in sync with client/src/app/components/
+    // rdio-scanner/led-colors.ts.
+    val Lime = Color(0xFF84CC16)
+    val Pink = Color(0xFFEC4899)
+    val Teal = Color(0xFF14B8A6)
+    val Violet = Color(0xFF7C3AED)
+}
+
+/**
+ * The colour a system message is shown in, in the same shades the webapp uses.
+ *
+ * The System Messages plugin gives each kind five colours of its own — green,
+ * teal, purple, yellow and pink for system messages; blue, amber, orange, red
+ * and grey for maintenance. A name this build does not know falls back to the
+ * first colour of the kind.
+ */
+fun systemMessageColor(name: String, kind: String): Color = when (name) {
+    "blue" -> Color(0xFF3884FF)
+    "green" -> Color(0xFF22AA62)
+    "amber" -> Color(0xFFF5AA23)
+    "yellow" -> Color(0xFFF0D028)
+    "teal" -> Color(0xFF14ACA6)
+    "pink" -> Color(0xFFEC4899)
+    "orange" -> Color(0xFFEA6214)
+    "red" -> Color(0xFFE84141)
+    "purple" -> Color(0xFF9D6AF5)
+    "grey" -> Color(0xFF8892A0)
+    else -> if (kind == "maintenance") Color(0xFF3884FF) else Color(0xFF22AA62)
 }
 
 object RdioShape {
@@ -64,7 +93,13 @@ fun RdioTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = Scheme, content = content)
 }
 
-/** Returns the hex color for a webapp-style `led: "blue" | "cyan" | ...` string. */
+/**
+ * Returns the hex color for a webapp-style `led: "blue" | "cyan" | ...` string.
+ *
+ * Unknown names (a color added after this build, or anything a stock
+ * chuot/rdio-scanner server might send) fall back to the default green,
+ * matching how the webapp and stock clients degrade.
+ */
 fun ledColor(name: String?): Color = when (name?.lowercase()) {
     "blue" -> RdioPalette.Blue
     "cyan" -> RdioPalette.Cyan
@@ -74,5 +109,17 @@ fun ledColor(name: String?): Color = when (name?.lowercase()) {
     "red" -> RdioPalette.Red
     "white" -> RdioPalette.White
     "yellow" -> RdioPalette.Yellow
+    "lime" -> RdioPalette.Lime
+    "pink" -> RdioPalette.Pink
+    "teal" -> RdioPalette.Teal
+    "violet" -> RdioPalette.Violet
     else -> RdioPalette.Green
 }
+
+/**
+ * A LED color at ~15% brightness — the dark module during a wig-wag flash,
+ * still faintly showing its color like a real lens does. Mirrors the webapp's
+ * dimmed() in main.component.ts.
+ */
+fun ledColorDimmed(color: Color): Color =
+    Color(color.red * 0.15f, color.green * 0.15f, color.blue * 0.15f)

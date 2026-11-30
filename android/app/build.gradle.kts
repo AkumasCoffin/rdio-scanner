@@ -30,8 +30,8 @@ android {
         applicationId = "solutions.saubeo.rdioscanner"
         minSdk = 26
         targetSdk = 35
-        versionCode = 78
-        versionName = "6.14.1-beta.1"
+        versionCode = 100
+        versionName = "6.14.6-beta.2"
         vectorDrawables.useSupportLibrary = true
     }
 

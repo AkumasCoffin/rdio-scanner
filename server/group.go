@@ -171,7 +171,11 @@ func (groups *Groups) Read(db *Database) error {
 	groups.mutex.Lock()
 	defer groups.mutex.Unlock()
 
-	groups.List = []*Group{}
+	// Built aside and swapped in only once the whole read has succeeded. The
+	// list used to be emptied first, so a read that failed — or ended early,
+	// which nothing checked for — left memory holding nothing while the table
+	// held everything, and the next write deletes whatever memory lacks.
+	list := []*Group{}
 
 	formatError := func(err error) error {
 		return fmt.Errorf("groups.read: %v", err)
@@ -196,7 +200,11 @@ func (groups *Groups) Read(db *Database) error {
 			continue
 		}
 
-		groups.List = append(groups.List, group)
+		list = append(list, group)
+	}
+
+	if err == nil {
+		err = rows.Err()
 	}
 
 	rows.Close()
@@ -204,6 +212,8 @@ func (groups *Groups) Read(db *Database) error {
 	if err != nil {
 		return formatError(err)
 	}
+
+	groups.List = list
 
 	return nil
 }
@@ -234,7 +244,8 @@ func (groups *Groups) Write(db *Database) error {
 		}
 		remove := true
 		for _, group := range groups.List {
-			if group.Id == nil || group.Id == rowId {
+			// See Accesses.Write: a new entry must not keep every old row.
+			if group.Id == rowId {
 				remove = false
 				break
 			}
@@ -270,7 +281,12 @@ func (groups *Groups) Write(db *Database) error {
 		if count == 0 {
 			idVal, hasId := group.Id.(uint)
 			if db.Config.DbType == DbTypePostgres && (!hasId || idVal == 0) {
-				_, err = db.Exec("insert into `rdioScannerGroups` (`label`) values (?)", group.Label)
+				// Through ExecInsert, which realigns the sequence and tries again
+				// if the key it was dealt is taken. Rows the admin form numbers
+				// itself are inserted under those numbers and never advance the
+				// sequence, so the first row the server adds on its own was handed
+				// a number already in use.
+				err = db.ExecInsert("rdioScannerGroups", "_id", "insert into `rdioScannerGroups` (`label`) values (?)", group.Label)
 			} else {
 				_, err = db.Exec("insert into `rdioScannerGroups` (`_id`, `label`) values (?, ?)", group.Id, group.Label)
 			}

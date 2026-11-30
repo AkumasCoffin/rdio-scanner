@@ -93,11 +93,27 @@ export enum RdioScannerCategoryType {
     Tag = 'tag',
 }
 
+/**
+ * A "has it / has none" filter a plugin registered, with the word it chose.
+ *
+ * The app renders whatever it is given here and knows nothing about what the
+ * text is. Nothing arrives when no plugin registers one, which is how the
+ * filter leaves with its plugin rather than lingering as a control over
+ * something that is no longer installed.
+ */
+export interface RdioScannerSearchFilter {
+    field: string;
+    label: string;
+}
+
 export interface RdioScannerConfig {
     afs?: string;
+    searchFilters?: RdioScannerSearchFilter[];
     alerts?: { [name: string]: RdioScannerBeep[] };
     branding?: string;
     dimmerDelay: number | false;
+    dualLed?: boolean;
+    wigWagLed?: boolean;
     email?: string;
     groups: { [key: string]: { [key: number]: number[] } };
     keypadBeeps: RdioScannerKeypadBeeps | false;
@@ -149,6 +165,12 @@ export interface RdioScannerEvent {
     pause?: boolean;
     playbackList?: RdioScannerPlaybackList;
     playbackPending?: number;
+    /**
+     * True once a cursor request came back empty: there is nothing past the far
+     * end of the loaded list. Replaces the total count the load-more button
+     * used to compare against.
+     */
+    searchExhausted?: boolean;
     queue?: number;
     queueTime?: number;
     queueJumped?: number;
@@ -187,29 +209,103 @@ export enum RdioScannerLivefeedMode {
 }
 
 export interface RdioScannerPlaybackList {
+    /**
+     * Total matches — only meaningful for offset callers. Cursor callers get 0
+     * because the server skips the count(*) for them, so nothing in the webapp
+     * may read this; use `results.length`.
+     */
     count: number;
     dateStart: Date;
     dateStop: Date;
     options: RdioScannerSearchOptions;
     results: RdioScannerCall[];
+    /**
+     * Set when a bounded scan stopped before the data did: the page is honest
+     * but partial, and nextAfter is where the scan ended — the position the
+     * next request must continue from. Deriving the next cursor from the last
+     * row shown would re-walk the same stretch forever.
+     */
+    more?: boolean;
+    nextAfter?: RdioScannerSearchCursor;
+}
+
+/**
+ * One end of a keyset page. `dateTime` alone is not unique — calls routinely
+ * share a timestamp at the stored precision — so the id rides along as the
+ * tiebreak, matching the `dateTime, id` ordering the server pages by.
+ */
+export interface RdioScannerSearchCursor {
+    dateTime: string;
+    id: number;
+}
+
+/**
+ * A talkgroup is only unique inside its system, so a multi-talkgroup filter has
+ * to travel as pairs. Same shape as `RdioScannerPreset.talkgroups` minus the
+ * naming, which is why a saved livefeed preset maps onto it directly.
+ */
+export interface RdioScannerSearchTalkgroupRef {
+    system: number;
+    talkgroup: number;
 }
 
 export interface RdioScannerSearchOptions {
+    /**
+     * Legacy single-day anchor with its own ±24h, sort-anchored meaning. Kept
+     * because the Android app and plugins still send it; the webapp now uses
+     * dateStart/dateStop instead.
+     */
     date?: Date;
+    /** Inclusive window, RFC3339. Covers one day, a slice of a day, or a span. */
+    dateStart?: string;
+    dateStop?: string;
+    /**
+     * A slice of the clock, "HH:MM" each, applied to every day in range rather
+     * than bounding the ends of the span. timeOffset carries the viewer's
+     * minutes from UTC, because calls are stored in UTC and nobody means UTC
+     * when they say four in the morning.
+     */
+    timeStart?: string;
+    timeStop?: string;
+    timeOffset?: number;
     group?: string;
+    groups?: string[];
     limit: number;
-    offset: number;
+    /** Names a plugin-registered field the call must carry. */
+    hasField?: string;
+    /** Names a plugin-registered field the call must not carry. */
+    lacksField?: string;
+    offset?: number;
     q?: string;
     sort: number;
     system?: number;
+    systems?: number[];
     tag?: string;
+    tags?: string[];
     talkgroup?: number;
+    talkgroups?: RdioScannerSearchTalkgroupRef[];
+    /**
+     * Keyset position. Present means "the chunk after this row"; the server
+     * ignores `offset` when it is set, so the two are never sent together.
+     */
+    after?: RdioScannerSearchCursor;
+    /**
+     * Declares that this caller pages by cursor, which lets the server skip the
+     * count(*) even on the first request of a walk — that first page is exactly
+     * where the full-table scan used to be paid.
+     */
+    cursor?: boolean;
 }
 
 export interface RdioScannerSystem {
     id: number;
     label: string;
-    led?: 'blue' | 'cyan' | 'green' | 'magenta' | 'orange' | 'red' | 'white' | 'yellow';
+    // A name from LED_COLORS (led-colors.ts). Typed as string rather than a
+    // union so a config from a newer or older server never fails the type —
+    // unknown names degrade to the default green LED at render time.
+    led?: string;
+    // Second LED color, shown when the dualLed option is enabled.
+    led2?: string;
     order?: number;
     talkgroups: RdioScannerTalkgroup[];
     units: RdioScannerUnit[];
@@ -221,7 +317,9 @@ export interface RdioScannerTalkgroup {
     group: string;
     id: number;
     label: string;
-    led?: 'blue' | 'cyan' | 'green' | 'magenta' | 'orange' | 'red' | 'white' | 'yellow';
+    // See RdioScannerSystem.led / led2.
+    led?: string;
+    led2?: string;
     name: string;
     tag: string;
     alert?: string;

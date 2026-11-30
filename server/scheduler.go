@@ -41,6 +41,15 @@ func (scheduler *Scheduler) pruneDatabase() error {
 	opts := scheduler.Controller.Options
 	db := scheduler.Controller.Database
 
+	// Listener samples share the PruneDays retention (0 = keep forever,
+	// same as calls) but not the plugin archive filter — samples are not
+	// calls. Log and continue on failure: returning here would let a
+	// broken listeners table block call and log pruning until the disk
+	// fills.
+	if err := scheduler.Controller.Listeners.Prune(db, opts.PruneDays); err != nil {
+		scheduler.Controller.Logs.LogEvent(LogLevelError, err.Error())
+	}
+
 	// Calls and logs prune independently. LogPruneDays lets logs be purged on
 	// their own (default 7-day) schedule even when call retention is long or
 	// disabled (PruneDays == 0) — otherwise a long call-retention setting would
@@ -60,6 +69,19 @@ func (scheduler *Scheduler) pruneDatabase() error {
 		if days, prune := scheduler.Controller.PluginDispatch.FilterPrune(opts.PruneDays); prune {
 			if err := scheduler.Controller.Calls.Prune(db, days); err != nil {
 				return err
+			}
+
+			// Rows are gone, so the cached earliest-call bounds are wrong in
+			// the one direction a TTL cannot heal.
+			scheduler.Controller.Calls.InvalidateSearchMeta()
+
+			// And what plugins kept against the calls that just went. Logged
+			// and carried on from: leftovers are untidy, not a reason to skip
+			// the log pruning below.
+			if removed, err := pruneCallExtensionRows(db, scheduler.Controller.PluginSearchExtensions()); err != nil {
+				scheduler.Controller.Logs.LogEvent(LogLevelError, fmt.Sprintf("pruning plugin data for removed calls: %v", err))
+			} else if removed > 0 {
+				scheduler.Controller.Logs.LogEvent(LogLevelInfo, fmt.Sprintf("removed %d plugin rows belonging to pruned calls", removed))
 			}
 		}
 	}

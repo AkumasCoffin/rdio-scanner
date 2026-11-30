@@ -31,6 +31,7 @@ type System struct {
 	Blacklists          Blacklists  `json:"blacklists"`
 	Label               string      `json:"label"`
 	Led                 any         `json:"led"`
+	Led2                any         `json:"led2"`
 	Order               uint        `json:"order"`
 	RowId               any         `json:"_id"`
 	Talkgroups          *Talkgroups `json:"talkgroups"`
@@ -74,6 +75,11 @@ func (system *System) FromMap(m map[string]any) *System {
 	switch v := m["led"].(type) {
 	case string:
 		system.Led = v
+	}
+
+	switch v := m["led2"].(type) {
+	case string:
+		system.Led2 = v
 	}
 
 	if v, ok := jsonUint(m["order"]); ok {
@@ -247,30 +253,42 @@ func (systems *Systems) GetScopedSystems(client *Client, groups *Groups, tags *T
 		}
 	}
 
-	for i, rawSystem := range rawSystems {
+	for _, rawSystem := range rawSystems {
 		talkgroupsMap := TalkgroupsMap{}
 
+		// This view belongs to one client, so it is built on its own copies.
+		// The unrestricted paths above put the configuration's own Talkgroups
+		// pointer in rawSystem, and sorting or renumbering through it rewrote
+		// the talkgroup order every other client — and the admin panel — reads,
+		// which the next save in the admin then wrote back to the database.
+		rawTalkgroups := make([]*Talkgroup, 0, len(rawSystem.Talkgroups.List))
+
+		for _, talkgroup := range rawSystem.Talkgroups.List {
+			scoped := *talkgroup
+			rawTalkgroups = append(rawTalkgroups, &scoped)
+		}
+
 		if sortTalkgroups {
-			sort.Slice(rawSystem.Talkgroups.List, func(i int, j int) bool {
-				return rawSystem.Talkgroups.List[i].Label < rawSystem.Talkgroups.List[j].Label
+			sort.Slice(rawTalkgroups, func(i int, j int) bool {
+				return rawTalkgroups[i].Id < rawTalkgroups[j].Id
 			})
-			for i := range rawSystem.Talkgroups.List {
-				rawSystem.Talkgroups.List[i].Order = uint(i + 1)
+			for i := range rawTalkgroups {
+				rawTalkgroups[i].Order = uint(i + 1)
 			}
 		}
 
-		for j, rawTalkgroup := range rawSystem.Talkgroups.List {
+		for _, rawTalkgroup := range rawTalkgroups {
 			group, ok := groups.GetGroup(rawTalkgroup.GroupId)
 			if !ok {
 				continue
 			}
-			rawSystems[i].Talkgroups.List[j].group = group.Label
+			rawTalkgroup.group = group.Label
 
 			tag, ok := tags.GetTag(rawTalkgroup.TagId)
 			if !ok {
 				continue
 			}
-			rawSystems[i].Talkgroups.List[j].tag = tag.Label
+			rawTalkgroup.tag = tag.Label
 
 			talkgroupMap := TalkgroupMap{
 				"id":    rawTalkgroup.Id,
@@ -287,6 +305,10 @@ func (systems *Systems) GetScopedSystems(client *Client, groups *Groups, tags *T
 
 			if rawTalkgroup.Led != nil {
 				talkgroupMap["led"] = rawTalkgroup.Led
+			}
+
+			if rawTalkgroup.Led2 != nil {
+				talkgroupMap["led2"] = rawTalkgroup.Led2
 			}
 
 			if rawTalkgroup.Alert != "" {
@@ -317,6 +339,10 @@ func (systems *Systems) GetScopedSystems(client *Client, groups *Groups, tags *T
 			systemMap["led"] = rawSystem.Led
 		}
 
+		if rawSystem.Led2 != nil {
+			systemMap["led2"] = rawSystem.Led2
+		}
+
 		if rawSystem.Alert != "" {
 			systemMap["alert"] = rawSystem.Alert
 		}
@@ -341,6 +367,7 @@ func (systems *Systems) Read(db *Database) error {
 		blacklists sql.NullString
 		err        error
 		led        sql.NullString
+		led2       sql.NullString
 		order      sql.NullFloat64
 		rowId      sql.NullFloat64
 		rows       *sql.Rows
@@ -349,14 +376,15 @@ func (systems *Systems) Read(db *Database) error {
 	systems.mutex.Lock()
 	defer systems.mutex.Unlock()
 
-	systems.List = []*System{}
+	// Built aside and swapped in on success: see Groups.Read.
+	list := []*System{}
 
 	formatError := func(err error) error {
 		return fmt.Errorf("systems.read: %v", err)
 	}
 
 	var alert sql.NullString
-	if rows, err = db.Query("select `_id`, `autoPopulate`, `blacklists`, `id`, `label`, `led`, `order`, `delay`, `alert` from `rdioScannerSystems`"); err != nil {
+	if rows, err = db.Query("select `_id`, `autoPopulate`, `blacklists`, `id`, `label`, `led`, `led2`, `order`, `delay`, `alert` from `rdioScannerSystems`"); err != nil {
 		return formatError(err)
 	}
 
@@ -376,7 +404,7 @@ func (systems *Systems) Read(db *Database) error {
 			Units:      NewUnits(),
 		}
 
-		if err = rows.Scan(&rowId, &system.AutoPopulate, &blacklists, &system.Id, &system.Label, &led, &order, &system.Delay, &alert); err != nil {
+		if err = rows.Scan(&rowId, &system.AutoPopulate, &blacklists, &system.Id, &system.Label, &led, &led2, &order, &system.Delay, &alert); err != nil {
 			break
 		}
 
@@ -398,11 +426,19 @@ func (systems *Systems) Read(db *Database) error {
 			system.Led = led.String
 		}
 
+		if led2.Valid && len(led2.String) > 0 {
+			system.Led2 = led2.String
+		}
+
 		if order.Valid && order.Float64 > 0 {
 			system.Order = uint(order.Float64)
 		}
 
-		systems.List = append(systems.List, system)
+		list = append(list, system)
+	}
+
+	if err == nil {
+		err = rows.Err()
 	}
 
 	rows.Close()
@@ -413,7 +449,7 @@ func (systems *Systems) Read(db *Database) error {
 
 	// Cursor is closed and its connection returned to the pool — safe to run
 	// the per-system reads now, and safe for them to return early on error.
-	for _, system := range systems.List {
+	for _, system := range list {
 		if err = system.Talkgroups.Read(db, system.Id); err != nil {
 			return err
 		}
@@ -423,9 +459,11 @@ func (systems *Systems) Read(db *Database) error {
 		}
 	}
 
-	sort.Slice(systems.List, func(i int, j int) bool {
-		return systems.List[i].Order < systems.List[j].Order
+	sort.Slice(list, func(i int, j int) bool {
+		return list[i].Order < list[j].Order
 	})
+
+	systems.List = list
 
 	return nil
 }
@@ -459,7 +497,8 @@ func (systems *Systems) Write(db *Database) error {
 		}
 		remove := true
 		for _, system := range systems.List {
-			if system.RowId == nil || (system.RowId == rowId && system.Id == systemId) {
+			// See Accesses.Write: a new entry must not keep every old row.
+			if system.RowId == rowId && system.Id == systemId {
 				remove = false
 				break
 			}
@@ -518,15 +557,15 @@ func (systems *Systems) Write(db *Database) error {
 		if count == 0 {
 			rowIdVal, hasRowId := system.RowId.(uint)
 			if db.Config.DbType == DbTypePostgres && (!hasRowId || rowIdVal == 0) {
-				_, err = db.Exec("insert into `rdioScannerSystems` (`autoPopulate`, `blacklists`, `id`, `label`, `led`, `order`, `delay`, `alert`) values (?, ?, ?, ?, ?, ?, ?, ?)", system.AutoPopulate, blacklists, system.Id, system.Label, system.Led, system.Order, system.Delay, system.Alert)
+				err = db.ExecInsert("rdioScannerSystems", "_id", "insert into `rdioScannerSystems` (`autoPopulate`, `blacklists`, `id`, `label`, `led`, `led2`, `order`, `delay`, `alert`) values (?, ?, ?, ?, ?, ?, ?, ?, ?)", system.AutoPopulate, blacklists, system.Id, system.Label, system.Led, system.Led2, system.Order, system.Delay, system.Alert)
 			} else {
-				_, err = db.Exec("insert into `rdioScannerSystems` (`_id`, `autoPopulate`, `blacklists`, `id`, `label`, `led`, `order`, `delay`, `alert`) values (?, ?, ?, ?, ?, ?, ?, ?, ?)", system.RowId, system.AutoPopulate, blacklists, system.Id, system.Label, system.Led, system.Order, system.Delay, system.Alert)
+				_, err = db.Exec("insert into `rdioScannerSystems` (`_id`, `autoPopulate`, `blacklists`, `id`, `label`, `led`, `led2`, `order`, `delay`, `alert`) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", system.RowId, system.AutoPopulate, blacklists, system.Id, system.Label, system.Led, system.Led2, system.Order, system.Delay, system.Alert)
 			}
 			if err != nil {
 				break
 			}
 
-		} else if _, err = db.Exec("update `rdioScannerSystems` set `_id` = ?, `autoPopulate` = ?, `blacklists` = ?, `id` = ?, `label` = ?, `led` = ?, `order` = ?, `delay` = ?, `alert` = ? where `_id` = ?", system.RowId, system.AutoPopulate, blacklists, system.Id, system.Label, system.Led, system.Order, system.Delay, system.Alert, system.RowId); err != nil {
+		} else if _, err = db.Exec("update `rdioScannerSystems` set `_id` = ?, `autoPopulate` = ?, `blacklists` = ?, `id` = ?, `label` = ?, `led` = ?, `led2` = ?, `order` = ?, `delay` = ?, `alert` = ? where `_id` = ?", system.RowId, system.AutoPopulate, blacklists, system.Id, system.Label, system.Led, system.Led2, system.Order, system.Delay, system.Alert, system.RowId); err != nil {
 			break
 		}
 

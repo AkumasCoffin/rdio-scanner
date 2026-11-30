@@ -18,6 +18,7 @@
 import { Injectable, NgZone } from '@angular/core';
 import { BehaviorSubject } from 'rxjs';
 import { anchorSelector, boostSelector, cssDeclarations } from './plugin-css';
+import { clearAdminToken, readAdminToken } from '../admin/admin-token';
 
 /**
  * The webapp is AOT-compiled and embedded in the server binary, so a plugin
@@ -187,8 +188,26 @@ interface DomDecoration {
  * token and nothing is added, so a plugin route that does not check one is
  * reached exactly as before.
  */
+/**
+ * Turns a plugin API response into its body, or an error.
+ *
+ * A 401 gets one extra step: the token is discarded. The allowlist the server
+ * checks tokens against lives in memory, so a restart invalidates every issued
+ * one while the browser still holds a perfectly well-formed copy — and a
+ * plugin's settings panel would go on rendering, and go on being refused, with
+ * nothing to say the session was the problem. Dropping it makes the admin panel
+ * ask for a password again, which is the actual fix.
+ */
+function readPluginApiResponse(res: Response): Promise<unknown> {
+    if (res.status === 401) {
+        clearAdminToken();
+    }
+
+    return res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`));
+}
+
 function pluginApiHeaders(): Record<string, string> {
-    const token = window?.sessionStorage?.getItem('rdio-scanner-admin-token') || '';
+    const token = readAdminToken();
 
     return token ? { Authorization: token } : {};
 }
@@ -390,6 +409,29 @@ export class RdioScannerPluginHostService {
             if (!this.loaded.has(entry.id)) {
                 this.load(entry);
             }
+        }
+    }
+
+    /**
+     * Loads plugin frontends from the list the server's loader script publishes.
+     *
+     * The ordinary path is sync(), driven by the plugins array on the scanner's
+     * CFG websocket message. The admin panel never receives that: it is a
+     * lazily-loaded module that talks HTTP to /api/admin/config and opens no
+     * socket, so nothing there ever loaded a plugin frontend and the one
+     * admin-side slot could not be filled. A plugin's admin UI was served,
+     * listed, and never run.
+     *
+     * The loader publishes the same list on every page, so the admin can use it
+     * directly. Idempotent: sync() skips anything already loaded, so arriving
+     * here after the socket has already synced changes nothing.
+     */
+    syncFromLoader(): void {
+        const published = (window as unknown as { rdioScannerPluginEntries?: PluginEntry[] })
+            .rdioScannerPluginEntries;
+
+        if (Array.isArray(published)) {
+            this.sync(published);
         }
     }
 
@@ -747,10 +789,24 @@ export class RdioScannerPluginHostService {
     }
 
     private keepStylesLast(): void {
+        // The tracked elements that already sit together at the end of <head>.
+        // They are where they should be, whatever their order among
+        // themselves.
+        const settled = new Set<Node>();
+        for (let node = document.head.lastChild; node && this.keepLast.has(node as HTMLElement); node = node.previousSibling) {
+            settled.add(node);
+        }
+
+        // Only the ones with something that is not a plugin stylesheet after
+        // them are moved. Testing for any next sibling at all, as this used
+        // to, is true of every tracked element but the last as soon as there
+        // are two: each was moved behind the other, which retriggered the
+        // observer, on every frame for the life of the page. A <link> that is
+        // moved is fetched again, so a plugin's stylesheet never stayed
+        // applied — the stream overlay drew with no styles whenever a second
+        // plugin had styles of its own.
         for (const element of this.keepLast) {
-            // Only when something actually follows it. Re-appending
-            // unconditionally would retrigger the observer forever.
-            if (element.parentNode === document.head && element.nextSibling) {
+            if (element.parentNode === document.head && !settled.has(element)) {
                 document.head.appendChild(element);
             }
         }
@@ -1106,14 +1162,14 @@ export class RdioScannerPluginHostService {
                 get(path: string): Promise<unknown> {
                     return fetch(`api/plugin/${pluginId}/${String(path).replace(/^\/+/, '')}`, {
                         headers: pluginApiHeaders(),
-                    }).then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))));
+                    }).then(readPluginApiResponse);
                 },
                 post(path: string, body: unknown): Promise<unknown> {
                     return fetch(`api/plugin/${pluginId}/${String(path).replace(/^\/+/, '')}`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json', ...pluginApiHeaders() },
                         body: JSON.stringify(body ?? {}),
-                    }).then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))));
+                    }).then(readPluginApiResponse);
                 },
             },
 

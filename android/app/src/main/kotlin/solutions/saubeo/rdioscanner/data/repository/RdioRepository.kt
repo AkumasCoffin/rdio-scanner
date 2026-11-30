@@ -2,6 +2,7 @@ package solutions.saubeo.rdioscanner.data.repository
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -10,7 +11,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -31,6 +34,9 @@ import solutions.saubeo.rdioscanner.data.protocol.ConfigDto
 import solutions.saubeo.rdioscanner.data.protocol.SearchOptions
 import solutions.saubeo.rdioscanner.data.protocol.SearchResults
 import solutions.saubeo.rdioscanner.data.protocol.ServerVersion
+import solutions.saubeo.rdioscanner.data.protocol.SystemMessageDto
+import solutions.saubeo.rdioscanner.data.protocol.SystemMessagesPayload
+import solutions.saubeo.rdioscanner.data.protocol.Wire
 import java.util.UUID
 
 /**
@@ -101,6 +107,19 @@ class RdioRepository(
     val pluginCallFields: StateFlow<Map<Long, Map<String, JsonElement>>> =
         _pluginCallFields.asStateFlow()
 
+    /**
+     * What the server's System Messages plugin is showing right now, in the
+     * order it should be shown. Empty on a server without the plugin, which
+     * never sends the frame.
+     */
+    private val _systemMessages = MutableStateFlow<List<SystemMessageDto>>(emptyList())
+
+    /** Whether a SYM frame has arrived since the list was last asked for. */
+    @Volatile
+    private var systemMessagesAnswered = false
+    private var systemMessagesWait: Job? = null
+    val systemMessages: StateFlow<List<SystemMessageDto>> = _systemMessages.asStateFlow()
+
     /** Websocket commands contributed by plugins, passed straight through. */
     val pluginMessages: SharedFlow<Pair<String, JsonElement?>> = client.pluginMessages
 
@@ -134,6 +153,59 @@ class RdioRepository(
                 }
                 settings.setSelection(everything, markInitialized = true)
             }
+        }.launchIn(scope)
+
+        // The System Messages plugin pushes its list whenever it changes, and
+        // each frame is the whole list, so the newest one simply replaces what
+        // was held.
+        client.pluginMessages.onEach { (command, payload) ->
+            if (command != CMD_SYSTEM_MESSAGES || payload == null) return@onEach
+            runCatching {
+                Wire.json.decodeFromJsonElement(SystemMessagesPayload.serializer(), payload)
+            }.onSuccess { decoded ->
+                systemMessagesAnswered = true
+                _systemMessages.value = decoded.messages.filter { it.id > 0 && it.title.isNotBlank() }
+            }
+        }.launchIn(scope)
+
+        // A push only reaches whoever was connected when it was sent, so ask
+        // for the list each time a connection is established.
+        //
+        // The list is kept while the connection is merely being re-made: a
+        // dropped socket passes through Error, Connecting and Authenticating
+        // on its way back, and emptying the list for that second would blank
+        // the strip and close the card under someone reading it. It is dropped
+        // when the session is really over, and when a reconnect is not
+        // answered — the plugin was switched off, or the server now has none —
+        // because nothing else would ever replace it.
+        state.onEach { current ->
+            when (current) {
+                is ConnectionState.Connected -> {
+                    // One wait at a time: the wait from a connection that
+                    // has since dropped would otherwise run out during this
+                    // one and empty a list that is about to be answered.
+                    systemMessagesWait?.cancel()
+                    systemMessagesAnswered = false
+                    client.sendPluginMessage(CMD_SYSTEM_MESSAGES)
+                    systemMessagesWait = scope.launch {
+                        delay(SYSTEM_MESSAGES_ANSWER_MS)
+                        if (!systemMessagesAnswered && state.value is ConnectionState.Connected) {
+                            _systemMessages.value = emptyList()
+                        }
+                    }
+                }
+                ConnectionState.Disconnected,
+                ConnectionState.AuthFailed,
+                ConnectionState.Expired,
+                ConnectionState.TooMany -> _systemMessages.value = emptyList()
+                else -> Unit
+            }
+        }.launchIn(scope)
+
+        // A different server is a different set of messages, however the
+        // switch was made.
+        settings.serverUrl.distinctUntilChanged().onEach {
+            _systemMessages.value = emptyList()
         }.launchIn(scope)
 
         // Collect every TRX (request reply or push) into the transcript
@@ -380,6 +452,12 @@ class RdioRepository(
     companion object {
         const val FLAG_PLAY = "p"
         const val FLAG_DOWNLOAD = "d"
+
+        /** The System Messages plugin's websocket command. */
+        const val CMD_SYSTEM_MESSAGES = "SYM"
+
+        /** How long a server is given to answer before it is taken to have no messages. */
+        const val SYSTEM_MESSAGES_ANSWER_MS = 5_000L
     }
 }
 

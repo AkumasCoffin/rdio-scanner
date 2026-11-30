@@ -1,7 +1,5 @@
 .stats-container {
     padding: 16px;
-    max-width: 1400px;
-    margin: 0 auto;
 }
 
 .stats-header {
@@ -380,3 +378,137 @@
     }
 }
 
+
+.range-filter {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 16px;
+
+    mat-button-toggle-group {
+        flex-wrap: wrap;
+        background: transparent;
+        border-color: rgba(255, 255, 255, 0.2);
+    }
+
+    mat-button-toggle {
+        background: transparent;
+        color: #a0a0a0;
+        font-size: 12px;
+
+        &.mat-button-toggle-checked {
+            background: rgba(0, 188, 212, 0.25);
+            color: #e0e0e0;
+        }
+    }
+}
+
+mat-expansion-panel.table-panel {
+    display: block;
+    background: var(--stats-surface-raised);
+    color: var(--stats-text);
+    border-radius: 8px;
+    margin-bottom: 24px;
+
+    .mat-expansion-panel-header-title {
+        align-items: center;
+        gap: 8px;
+        color: var(--stats-text);
+        font-weight: 500;
+
+        mat-icon {
+            color: var(--chart-orange);
+            font-size: 20px;
+            width: 20px;
+            height: 20px;
+        }
+    }
+
+    ::ng-deep .mat-expansion-panel-body {
+        padding: 0;
+    }
+
+    ::ng-deep .mat-expansion-indicator::after {
+        color: var(--stats-text-muted);
+    }
+}
+
+/* Phones: two stat tiles per row rather than one, and charts that don't
+   dwarf everything else. */
+@media (max-width: 719px) {
+    .stats-container {
+        padding: 8px 0;
+    }
+
+    .overview-cards {
+        gap: 8px;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        margin-bottom: 16px;
+    }
+
+    .stat-card {
+        padding: 10px;
+
+        .stat-icon {
+            height: 32px;
+            min-width: 32px;
+            width: 32px;
+        }
+
+        .stat-value {
+            font-size: 1.05rem;
+        }
+    }
+
+    .range-filter {
+        justify-content: flex-start;
+    }
+
+    .chart-card {
+        padding: 8px;
+
+        .chart-container {
+            height: 220px;
+        }
+    }
+
+    .stats-header h2 {
+        font-size: 1.1rem;
+    }
+
+    // The cells give up some padding, which is enough for these tables to fit
+    // outright at most phone widths. .table-scroll below is the fallback for
+    // the rest.
+    .talkgroups-table,
+    .units-table {
+        th,
+        td {
+            padding-left: 8px;
+            padding-right: 8px;
+        }
+    }
+}
+
+// The dashboard's tables are the one thing here with a width of their own:
+// their columns want more than a phone has, and the overflow pushed the whole
+// admin pane sideways — the page scrolled left and right with nothing out
+// there to see, because the thing that was too wide sat in a panel that had no
+// opinion about it.
+//
+// The wrapper exists because the obvious target does not work: the panel body
+// is Material's own element, not part of this component's template, so an
+// emulated-encapsulation rule never reaches it. A div this template owns does
+// get styled, and a table that cannot fit now takes its scrolling with it
+// instead of handing it to the page.
+.table-scroll {
+    overflow-x: auto;
+}
+
+// A ligature the bundled Material Icons font does not carry renders as its
+// own literal name — "calendar_month" came out as 336px of text rather than a
+// 24px glyph. The text sat outside the card with nothing to clip it, so the
+// dashboard scrolled sideways on a phone with nothing out there to look at.
+// Clipping here means the worst a missing icon can do is show nothing, rather
+// than quietly reshape the page.
+.stat-icon mat-icon {
+    overflow: hidden;
+}

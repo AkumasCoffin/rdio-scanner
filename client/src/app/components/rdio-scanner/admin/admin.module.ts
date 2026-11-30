@@ -28,6 +28,7 @@ import { RdioScannerAdminAccessComponent } from './config/access/access.componen
 import { RdioScannerAdminApiKeysComponent } from './config/api-keys/api-keys.component';
 import { RdioScannerAdminDirWatchComponent } from './config/dir-watch/dir-watch.component';
 import { RdioScannerAdminDownstreamsComponent } from './config/downstreams/downstreams.component';
+import { RdioScannerAdminPatchesComponent } from './config/patches/patches.component';
 import { RdioScannerAdminGroupsComponent } from './config/groups/groups.component';
 import { RdioScannerAdminOptionsComponent } from './config/options/options.component';
 import { RdioScannerAdminSystemsSelectComponent } from './config/systems/select/select.component';
@@ -39,12 +40,14 @@ import { RdioScannerAdminTagsComponent } from './config/tags/tags.component';
 import { RdioScannerAdminLoginComponent } from './login/login.component';
 import { RdioScannerAdminLogsComponent } from './logs/logs.component';
 import { RdioScannerAdminPluginsComponent } from './plugins/plugins.component';
+import { RdioScannerAdminPluginUninstallDialogComponent } from './plugins/uninstall-dialog.component';
+import { RdioScannerAdminRestartDialogComponent } from './restart-dialog.component';
 import { RdioScannerAdminStatsComponent } from './stats/stats.component';
 import { RdioScannerAdminTodosComponent } from './todos/todos.component';
 import { RdioScannerAdminToolsComponent } from './tools/tools.component';
-import { RdioScannerAdminImportExportConfigComponent } from './tools/import-export-config/import-export-config.component';
-import { RdioScannerAdminImportTalkgroupsComponent } from './tools/import-talkgroups/import-talkgroups.component';
-import { RdioScannerAdminImportUnitsComponent } from './tools/import-units/import-units.component';
+import { RdioScannerAdminExportComponent } from './tools/export/export.component';
+import { RdioScannerAdminImportComponent } from './tools/import/import.component';
+import { RdioScannerAdminImportMergeDialogComponent } from './tools/import/merge-dialog.component';
 import { RdioScannerAdminPasswordComponent } from './tools/password/password.component';
 import { RdioScannerAdminUpdatesComponent } from './tools/updates/updates.component';
 
@@ -56,15 +59,18 @@ import { RdioScannerAdminUpdatesComponent } from './tools/updates/updates.compon
         RdioScannerAdminApiKeysComponent,
         RdioScannerAdminDirWatchComponent,
         RdioScannerAdminDownstreamsComponent,
+        RdioScannerAdminPatchesComponent,
         RdioScannerAdminGroupsComponent,
-        RdioScannerAdminImportExportConfigComponent,
-        RdioScannerAdminImportTalkgroupsComponent,
-        RdioScannerAdminImportUnitsComponent,
+        RdioScannerAdminExportComponent,
+        RdioScannerAdminImportComponent,
+        RdioScannerAdminImportMergeDialogComponent,
         RdioScannerAdminLoginComponent,
         RdioScannerAdminLogsComponent,
         RdioScannerAdminOptionsComponent,
         RdioScannerAdminPasswordComponent,
         RdioScannerAdminPluginsComponent,
+        RdioScannerAdminPluginUninstallDialogComponent,
+        RdioScannerAdminRestartDialogComponent,
         RdioScannerAdminStatsComponent,
         RdioScannerAdminSystemComponent,
         RdioScannerAdminSystemsComponent,

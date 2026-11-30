@@ -17,10 +17,13 @@
  * ****************************************************************************
  */
 
-import { ChangeDetectionStrategy, ChangeDetectorRef, Component, OnDestroy, QueryList, ViewChildren, ViewEncapsulation } from '@angular/core';
+import { ChangeDetectionStrategy, ChangeDetectorRef, Component, Input, OnDestroy, OnInit, QueryList, ViewChildren, ViewEncapsulation } from '@angular/core';
 import { FormArray, FormControl, FormGroup } from '@angular/forms';
 import { MatExpansionPanel } from '@angular/material/expansion';
 import { AdminEvent, RdioScannerAdminService, Config } from '../admin.service';
+
+/** The config sections the tab shell can point this host at. */
+export type ConfigSection = 'options' | 'systems' | 'groupsTags' | 'patches' | 'access' | 'apiKeys' | 'dirWatch' | 'downstreams';
 
 @Component({
     changeDetection: ChangeDetectionStrategy.OnPush,
@@ -29,7 +32,11 @@ import { AdminEvent, RdioScannerAdminService, Config } from '../admin.service';
     styleUrls: ['./config.component.scss'],
     templateUrl: './config.component.html',
 })
-export class RdioScannerAdminConfigComponent implements OnDestroy {
+export class RdioScannerAdminConfigComponent implements OnDestroy, OnInit {
+    // Which section renders. The single instance (and so the single reactive
+    // form with any unsaved edits) stays alive across section switches.
+    @Input() section: ConfigSection = 'options';
+
     docker = false;
 
     form: FormGroup | undefined;
@@ -58,6 +65,10 @@ export class RdioScannerAdminConfigComponent implements OnDestroy {
         return this.form?.get('options') as FormGroup;
     }
 
+    get patches(): FormArray {
+        return this.form?.get('patches') as FormArray;
+    }
+
     get systems(): FormArray {
         return this.form?.get('systems') as FormArray;
     }
@@ -83,6 +94,21 @@ export class RdioScannerAdminConfigComponent implements OnDestroy {
 
     private loaded = false;
 
+    // Each section as the form held it when it was last in step with the
+    // server, as text. What save() compares against: see there.
+    private baseline: { [section: string]: string } = {};
+
+    private snapshot(form: FormGroup): { [section: string]: string } {
+        const raw = form.getRawValue();
+        const sections: { [section: string]: string } = {};
+
+        for (const key of Object.keys(raw)) {
+            sections[key] = JSON.stringify(raw[key]);
+        }
+
+        return sections;
+    }
+
     private eventSubscription = this.adminService.event.subscribe(async (event: AdminEvent) => {
         if ('authenticated' in event && event.authenticated === true) {
             this.config = await this.adminService.getConfig();
@@ -93,9 +119,16 @@ export class RdioScannerAdminConfigComponent implements OnDestroy {
         }
 
         if ('config' in event) {
+            // Every save is answered twice: once in the reply to the save and
+            // once more by this push, which goes to every open admin page.
+            // Rebuilding the form for the second copy doubled the wait after a
+            // save on a server with thousands of talkgroups and units, to show
+            // exactly what was already on screen.
+            const same = !!this.config && JSON.stringify(event.config) === JSON.stringify(this.config);
+
             this.config = event.config;
 
-            if (this.loaded && this.form?.pristine) {
+            if (!same && this.loaded && this.form?.pristine) {
                 this.reset();
             }
         }
@@ -111,6 +144,13 @@ export class RdioScannerAdminConfigComponent implements OnDestroy {
         private adminService: RdioScannerAdminService,
         private ngChangeDetectorRef: ChangeDetectorRef,
     ) { }
+
+    // The host is always instantiated once authenticated (the tab shell keeps
+    // it alive behind every tab), so the config loads on init rather than on
+    // an accordion expand as before.
+    ngOnInit(): void {
+        this.load();
+    }
 
     ngOnDestroy(): void {
         this.eventSubscription.unsubscribe();
@@ -138,6 +178,10 @@ export class RdioScannerAdminConfigComponent implements OnDestroy {
         this.loaded = true;
 
         this.form = this.adminService.newConfigForm(config);
+
+        // An import hands in a configuration the server has not seen, so its
+        // sections are measured against the one it has.
+        this.baseline = this.snapshot(config === this.config ? this.form : this.adminService.newConfigForm(this.config));
 
         this.form.statusChanges.subscribe(() => {
             this.ngChangeDetectorRef.markForCheck();
@@ -182,15 +226,26 @@ export class RdioScannerAdminConfigComponent implements OnDestroy {
         this.ngChangeDetectorRef.markForCheck();
     }
 
+    /** True while a save is on its way to the server. */
+    saving = false;
+
     async save(): Promise<void> {
         if (!this.form) return;
 
+        // Only the sections that were edited are sent, measured against the
+        // form as it was built rather than against what the server sent.
+        //
+        // The two are never written the same way — the server lists a
+        // system's fields in a different order from the form, and sends
+        // fields the form does not hold — so compared directly, systems,
+        // options, patches and dirwatches looked changed on every save.
+        // Switching one option therefore sent every talkgroup and unit there
+        // is, for the server to write again.
         const raw = this.form.getRawValue();
-        const original: any = this.config ?? {};
         const payload: any = {};
 
         for (const key of Object.keys(raw)) {
-            if (JSON.stringify(raw[key]) !== JSON.stringify(original[key])) {
+            if (JSON.stringify(raw[key]) !== this.baseline[key]) {
                 payload[key] = raw[key];
             }
         }
@@ -200,8 +255,37 @@ export class RdioScannerAdminConfigComponent implements OnDestroy {
             return;
         }
 
-        this.form.markAsPristine();
+        // One save at a time: the form stays dirty until the server answers,
+        // so the button stays live, and a second click would send the same
+        // new rows twice.
+        if (this.saving) return;
 
-        await this.adminService.saveConfig(payload);
+        this.saving = true;
+
+        try {
+            const saved = await this.adminService.saveConfig(payload);
+
+            // Only a save the server accepted clears the edits. The form used
+            // to be marked pristine before the request went out and the answer
+            // was never looked at. A refused save then showed as saved, with
+            // Save disabled; a failed one was worse, because the server pushes
+            // its unchanged config after a failure and a pristine form takes
+            // that push as the new truth — every unsaved edit in every tab
+            // replaced, with a seven-second toast as the only trace.
+            //
+            // Rebuilt from what the server stored, so rows added in this save
+            // pick up the ids they were given and are not inserted again by
+            // the next one.
+            if (saved) {
+                this.config = saved;
+
+                this.reset();
+            }
+
+        } finally {
+            this.saving = false;
+
+            this.ngChangeDetectorRef.markForCheck();
+        }
     }
 }

@@ -23,6 +23,8 @@ import { AbstractControl, FormArray, FormBuilder, FormGroup, ValidationErrors, V
 import { MatSnackBar } from '@angular/material/snack-bar';
 import { firstValueFrom, timer } from 'rxjs';
 import { AppUpdateService } from '../../../shared/update/update.service';
+import { LED_NAMES } from '../led-colors';
+import { readAdminToken, writeAdminToken } from './admin-token';
 
 export interface Access {
     _id?: string;
@@ -93,6 +95,7 @@ export interface Config {
     ffmpegInstallHint?: string;
     groups?: Group[];
     options?: Options;
+    patches?: Patch[];
     systems?: System[];
     tags?: Tag[];
 }
@@ -238,6 +241,33 @@ export interface DirWatch {
     type?: string;
 }
 
+/**
+ * A set of talkgroups on one system that carry the same conversation.
+ *
+ * The server collapses the copies that arrive on each member into one call,
+ * filed under `talkgroupId` and carrying the whole set as its patches.
+ */
+export interface Patch {
+    _id?: string;
+    disabled?: boolean;
+    label?: string;
+    order?: number;
+    systemId?: number;
+    /** Derived by the server from the top of the ranked list; not edited. */
+    talkgroupId?: number;
+    primaryTalkgroupId?: number;
+    /**
+     * The members in display order, which is the ranking: the surviving call
+     * files under the highest-listed talkgroup that actually received a copy.
+     */
+    talkgroups?: number[];
+    /**
+     * How far apart, in seconds, this patch's recorders may stamp the copies
+     * of one transmission. Zero means they must match exactly.
+     */
+    delay?: number;
+}
+
 export interface Downstream {
     _id?: string;
     apiKey?: string;
@@ -287,6 +317,7 @@ export interface LogsQueryOptions {
 export interface Options {
     afsSystems?: string;
     audioConversion?: 0 | 1 | 2 | 3;
+    autoDetectPatches?: boolean;
     autoPopulate?: boolean;
     branding?: string;
     dimmerDelay?: number;
@@ -299,7 +330,10 @@ export interface Options {
     pruneDays?: number;
     logPruneDays?: number;
     logPruneCount?: number;
+    dualLed?: boolean;
+    wigWagLed?: boolean;
     searchPatchedTalkgroups?: boolean;
+    showListenerStats?: boolean;
     showListenersCount?: boolean;
     sortByGroups?: boolean;
     sortByTags?: boolean;
@@ -317,6 +351,7 @@ export interface System {
     id?: number;
     label?: string;
     led?: string | null;
+    led2?: string | null;
     order?: number | null;
     talkgroups?: Talkgroup[];
     units?: Unit[];
@@ -335,6 +370,7 @@ export interface Talkgroup {
     id?: number;
     label?: string;
     led?: string | null;
+    led2?: string | null;
     name?: string;
     order?: number;
     tagId?: number;
@@ -400,6 +436,17 @@ export interface StatsTalkgroupUnit {
     lastCall: string;
 }
 
+export interface StatsListenerBucket {
+    startUtc: string;
+    avg: number;
+    peak: number;
+}
+
+export interface StatsTopCategory {
+    label: string;
+    count: number;
+}
+
 export interface StatsResponse {
     overview: StatsOverview;
     /**
@@ -409,10 +456,34 @@ export interface StatsResponse {
      * browser's local timezone — wire format stays pure UTC.
      */
     hourBuckets: StatsHourBucket[];
+    /**
+     * Dense 10-minute call counts for the last 48 hours — used by the
+     * short filter ranges. Zeros mean no calls, same as hourBuckets.
+     */
+    callFineBuckets?: StatsHourBucket[];
+    /** 5-minute counts over the last 6 hours, for the 1-hour range. */
+    callMicroBuckets?: StatsHourBucket[];
     topTalkgroups: StatsTopTalkgroup[];
     topSystems: StatsTopSystem[];
+    /**
+     * Option-aware "Top ..." ranking: by group when Sort By Groups is on,
+     * by tag when Sort By Tags is on, else by system.
+     */
+    topCategories?: StatsTopCategory[];
+    topCategoriesKind?: string;
     topUnits: StatsTopUnit[];
     lastHourTalkgroups: StatsLastHourTalkgroup[];
+    /**
+     * 10-minute-granular listener averages/peaks, sparse: absent slots mean
+     * the server was down, a present bucket with avg 0 means nobody
+     * listening. Absent entirely on the public endpoint unless
+     * showListenerStats is on.
+     */
+    listenerBuckets?: StatsListenerBucket[];
+    /** Configured inventory counts, from the server's in-memory config. */
+    configuredSystems?: number;
+    configuredTalkgroups?: number;
+    configuredUnits?: number;
 }
 
 enum url {
@@ -424,7 +495,7 @@ enum url {
     stats = 'stats',
 }
 
-const SESSION_STORAGE_KEY = 'rdio-scanner-admin-token';
+
 
 @Injectable()
 export class RdioScannerAdminService implements OnDestroy {
@@ -449,11 +520,11 @@ export class RdioScannerAdminService implements OnDestroy {
     private _passwordNeedChange = false;
 
     private get token(): string {
-        return window?.sessionStorage?.getItem(SESSION_STORAGE_KEY) || '';
+        return readAdminToken();
     }
 
     private set token(token: string) {
-        window?.sessionStorage?.setItem(SESSION_STORAGE_KEY, token);
+        writeAdminToken(token);
     }
 
     constructor(
@@ -524,7 +595,7 @@ export class RdioScannerAdminService implements OnDestroy {
     }
 
     getLeds(): string[] {
-        return ['blue', 'cyan', 'green', 'magenta', 'orange', 'red', 'white', 'yellow'];
+        return LED_NAMES;
     }
 
     async getLogs(options: LogsQueryOptions): Promise<LogsQuery | undefined> {
@@ -548,7 +619,9 @@ export class RdioScannerAdminService implements OnDestroy {
         try {
             // Server response is pure UTC — hourBuckets carry RFC3339
             // startUtc and the client bins them in the browser's TZ for
-            // display.
+            // display. One shared snapshot regardless of the dashboard's
+            // range filter: every range is sliced client-side, so switching
+            // ranges costs no request.
             const res = await firstValueFrom(this.ngHttpClient.get<StatsResponse>(
                 this.getUrl(url.stats),
                 { headers: this.getHeaders(), responseType: 'json' },
@@ -612,11 +685,23 @@ export class RdioScannerAdminService implements OnDestroy {
 
     async logout(): Promise<boolean> {
         try {
-            this.ngHttpClient.post(
-                this.getUrl(url.logout),
-                null,
-                { headers: this.getHeaders(), responseType: 'text' },
-            );
+            // Awaited, which is also what sends it. HttpClient builds a cold
+            // observable: nothing goes on the wire until something subscribes,
+            // and this call was left unsubscribed — so Logout cleared the
+            // token from this browser and never told the server, where it
+            // stayed valid until a restart or five later logins pushed it out.
+            //
+            // A failure here must not keep someone signed in on this screen,
+            // so it is swallowed and the local sign-out below still happens.
+            try {
+                await firstValueFrom(this.ngHttpClient.post(
+                    this.getUrl(url.logout),
+                    null,
+                    { headers: this.getHeaders(), responseType: 'text' },
+                ));
+            } catch {
+                // The server is unreachable or already forgot the token.
+            }
 
             this.configWebSocketClose();
 
@@ -633,7 +718,13 @@ export class RdioScannerAdminService implements OnDestroy {
         }
     }
 
-    async saveConfig(config: Config): Promise<Config> {
+    /**
+     * Sends a configuration change. Resolves with the configuration as the
+     * server stored it, or null if the save was refused or failed — the caller
+     * needs to tell those apart, and returning the request back, as this used
+     * to, made a failure look exactly like a success.
+     */
+    async saveConfig(config: Config): Promise<Config | null> {
         try {
             const res = await firstValueFrom(this.ngHttpClient.put<{ config: Config }>(
                 this.getUrl(url.config),
@@ -651,7 +742,7 @@ export class RdioScannerAdminService implements OnDestroy {
                 this.errorHandler(error);
             }
 
-            return config;
+            return null;
         }
     }
 
@@ -686,6 +777,7 @@ export class RdioScannerAdminService implements OnDestroy {
             downstreams: this.ngFormBuilder.array(config?.downstreams?.map((downstream) => this.newDownstreamForm(downstream)) || []),
             groups: this.ngFormBuilder.array(config?.groups?.map((group) => this.newGroupForm(group)) || []),
             options: this.newOptionsForm(config?.options),
+            patches: this.ngFormBuilder.array(config?.patches?.map((patch) => this.newPatchForm(patch)) || []),
             systems: this.newIdFormArray(config?.systems?.map((system) => this.newSystemForm(system)) || []),
             tags: this.ngFormBuilder.array(config?.tags?.map((tag) => this.newTagForm(tag)) || []),
         });
@@ -719,6 +811,18 @@ export class RdioScannerAdminService implements OnDestroy {
         });
     }
 
+    newPatchForm(patch?: Patch): FormGroup {
+        return this.ngFormBuilder.group({
+            _id: [patch?._id],
+            disabled: [patch?.disabled],
+            label: [patch?.label, Validators.required],
+            order: [patch?.order],
+            systemId: [patch?.systemId, Validators.required],
+            talkgroups: [patch?.talkgroups || [], this.validatePatchTalkgroups()],
+            delay: [patch?.delay ?? 0, [Validators.min(0), Validators.max(30)]],
+        });
+    }
+
     newGroupForm(group?: Group): FormGroup {
         return this.ngFormBuilder.group({
             _id: [group?._id],
@@ -741,6 +845,7 @@ export class RdioScannerAdminService implements OnDestroy {
             id: [system?.id, [Validators.required, Validators.min(1)]],
             label: [system?.label, Validators.required],
             led: [system?.led],
+            led2: [system?.led2],
             order: [system?.order],
             talkgroups: this.newIdFormArray(system?.talkgroups?.map((talkgroup) => this.newTalkgroupForm(talkgroup)) || []),
             units: this.newIdFormArray(system?.units?.map((unit) => this.newUnitForm(unit)) || []),
@@ -756,6 +861,7 @@ export class RdioScannerAdminService implements OnDestroy {
             id: [talkgroup?.id, [Validators.required, Validators.min(1)]],
             label: [talkgroup?.label, Validators.required],
             led: [talkgroup?.led],
+            led2: [talkgroup?.led2],
             name: [talkgroup?.name, Validators.required],
             order: [talkgroup?.order],
             tagId: [talkgroup?.tagId, [Validators.required, this.validateTag()]],
@@ -777,9 +883,12 @@ export class RdioScannerAdminService implements OnDestroy {
             afsSystems: [options?.afsSystems, this.validateAfsSystems()],
             audioConversion: [options?.audioConversion],
             autoPopulate: [options?.autoPopulate],
+            autoDetectPatches: [options?.autoDetectPatches ?? false],
             branding: [options?.branding],
             dimmerDelay: [options?.dimmerDelay, [Validators.required, Validators.min(0)]],
             disableDuplicateDetection: [options?.disableDuplicateDetection],
+            dualLed: [options?.dualLed ?? false],
+            wigWagLed: [options?.wigWagLed ?? false],
             duplicateDetectionTimeFrame: [options?.duplicateDetectionTimeFrame, [Validators.required, Validators.min(0)]],
             email: [options?.email],
             keypadBeeps: [options?.keypadBeeps, Validators.required],
@@ -789,6 +898,7 @@ export class RdioScannerAdminService implements OnDestroy {
             logPruneDays: [options?.logPruneDays, [Validators.min(0)]],
             logPruneCount: [options?.logPruneCount, [Validators.min(0)]],
 			searchPatchedTalkgroups: [options?.searchPatchedTalkgroups],
+			showListenerStats: [options?.showListenerStats ?? false],
 			showListenersCount: [options?.showListenersCount],
             sortByGroups: [options?.sortByGroups ?? false],
             sortByTags: [options?.sortByTags ?? false],
@@ -962,6 +1072,50 @@ export class RdioScannerAdminService implements OnDestroy {
         ));
     }
 
+    /**
+     * Restarts the server on the binary it is already running.
+     *
+     * Plugins load once at startup, so anything installed, updated, enabled or
+     * disabled needs this before it takes effect.
+     */
+    async restartServer(): Promise<{ ok: boolean; restarting: boolean }> {
+        return await firstValueFrom(this.ngHttpClient.post<{ ok: boolean; restarting: boolean }>(
+            `${window.location.href}/../api/admin/restart`,
+            {},
+            { headers: this.getHeaders(), responseType: 'json' },
+        ));
+    }
+
+    /**
+     * Resolves once the server answers again, or rejects when it has not come
+     * back in time.
+     *
+     * A restart drops this connection, so the page cannot simply wait on the
+     * request it sent. Polling something cheap and unauthenticated is what
+     * turns "the page went blank" into a wait with an end to it.
+     */
+    async waitForServer(timeoutMs = 60000): Promise<void> {
+        const deadline = Date.now() + timeoutMs;
+
+        // The server is still up for a moment after answering, so a poll that
+        // starts immediately would succeed against the instance on its way out.
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+
+        while (Date.now() < deadline) {
+            try {
+                await firstValueFrom(this.ngHttpClient.get(
+                    `${window.location.href}/../api/capabilities`,
+                    { responseType: 'text' },
+                ));
+                return;
+            } catch (err) {
+                await new Promise((resolve) => setTimeout(resolve, 1000));
+            }
+        }
+
+        throw new Error('the server did not come back');
+    }
+
     async cancelUpdate(): Promise<{ ok: boolean }> {
         return await firstValueFrom(this.ngHttpClient.post<{ ok: boolean }>(
             `${window.location.href}/../api/admin/update/cancel`,
@@ -1124,6 +1278,15 @@ export class RdioScannerAdminService implements OnDestroy {
             const type = dirwatch.type;
 
             return ['dsdplus', 'trunk-recorder', 'sdr-trunk'].includes(type) || control.value !== null || /#TG/.test(mask) ? null : { required: true };
+        };
+    }
+
+    /** A patch of one talkgroup is just that talkgroup. */
+    private validatePatchTalkgroups(): ValidatorFn {
+        return (control: AbstractControl): ValidationErrors | null => {
+            const talkgroups: number[] = control.value || [];
+
+            return talkgroups.length > 1 ? null : { tooFew: true };
         };
     }
 

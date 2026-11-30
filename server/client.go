@@ -271,6 +271,8 @@ func (client *Client) SendConfig(groups *Groups, options *Options, systems *Syst
 		"alerts":             Alerts,
 		"branding":           options.Branding,
 		"dimmerDelay":        options.DimmerDelay,
+		"dualLed":            options.DualLed,
+		"wigWagLed":          options.WigWagLed,
 		"email":              options.Email,
 		"groups":             client.GroupsMap,
 		"keypadBeeps":        GetKeypadBeeps(options),
@@ -308,6 +310,14 @@ func (client *Client) SendConfig(groups *Groups, options *Options, systems *Syst
 		// and it asks for this before it has an admin session.
 		if entries := client.Controller.PluginWebEntries(); len(entries) > 0 {
 			payload["plugins"] = entries
+		}
+
+		// Presence filters the search rail may offer, each named by the plugin
+		// that registered the text behind it. Absent when nothing registers
+		// one, which is how the filter disappears with its plugin instead of
+		// lingering as a control over something no longer there.
+		if filters := client.Controller.PluginSearchFilters(); len(filters) > 0 {
+			payload["searchFilters"] = filters
 		}
 	}
 
@@ -392,6 +402,32 @@ func (clients *Clients) AccessCount(client *Client) int {
 	defer clients.mutex.RUnlock()
 
 	for c := range clients.Map {
+		if other, ok := accessIdentity(c.Access); ok && other == identity {
+			count++
+		}
+	}
+
+	return count
+}
+
+// OthersOnAccess counts the registered connections holding the given access,
+// leaving out the one asking. It takes the access rather than reading the
+// client's own, because the question is asked before the grant is attached.
+func (clients *Clients) OthersOnAccess(client *Client, access *Access) int {
+	identity, ok := accessIdentity(access)
+	if !ok {
+		return 0
+	}
+
+	count := 0
+
+	clients.mutex.RLock()
+	defer clients.mutex.RUnlock()
+
+	for c := range clients.Map {
+		if c == client {
+			continue
+		}
 		if other, ok := accessIdentity(c.Access); ok && other == identity {
 			count++
 		}
@@ -485,6 +521,47 @@ func (clients *Clients) EmitCall(call *Call, restricted bool) (recipients int) {
 	}
 
 	return recipients
+}
+
+// EmitPatchUpdate tells listeners that a call they have already been sent was
+// received on more talkgroups than it named at the time, and where it now
+// sits.
+//
+// The live feed cannot get this right first time. The copies of a patched
+// transmission arrive one per talkgroup, and the first is sent the moment it
+// lands, while the others are still in flight — so the call goes out at once
+// and is corrected here, rather than every listener paying a delay on every
+// patched call for the chance that a sibling follows.
+//
+// Carries no audio and asks for nothing to be played. A listener with no such
+// call ignores it, which is what makes it safe to send to everyone the access
+// rules allow.
+func (clients *Clients) EmitPatchUpdate(call *Call, restricted bool) {
+	payload := map[string]any{
+		"id":        call.Id,
+		"patches":   call.Patches,
+		"talkgroup": call.Talkgroup,
+	}
+
+	clients.mutex.RLock()
+
+	candidates := make([]*Client, 0, len(clients.Map))
+
+	for c := range clients.Map {
+		// Deliberately not filtered by the livefeed selection the way EmitCall
+		// is: a patched call can be promoted onto a talkgroup its recipient
+		// does not hold, and the listener who was sent it is still the
+		// listener who needs the correction.
+		if !restricted || c.Access.HasAccess(call) {
+			candidates = append(candidates, c)
+		}
+	}
+
+	clients.mutex.RUnlock()
+
+	for _, c := range candidates {
+		c.enqueue(&Message{Command: MessageCommandPatch, Payload: payload})
+	}
 }
 
 func (clients *Clients) EmitConfig(groups *Groups, options *Options, systems *Systems, tags *Tags, restricted bool) {

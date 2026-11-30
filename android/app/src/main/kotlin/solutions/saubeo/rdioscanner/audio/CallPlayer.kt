@@ -24,6 +24,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import solutions.saubeo.rdioscanner.data.protocol.CallDto
 import solutions.saubeo.rdioscanner.data.protocol.OscillatorBeep
+import solutions.saubeo.rdioscanner.util.parseIsoInstant
 import java.io.File
 import java.util.UUID
 
@@ -218,22 +219,57 @@ class CallPlayer(private val context: Context) {
             .setUri(Uri.fromFile(file))
             .setMediaMetadata(buildCallMetadata(call, systemLabel, talkgroupLabel, talkgroupName))
             .build()
-        player.addMediaItem(item)
         // After STATE_ENDED, calling play() alone does not resume — you have
         // to seek out of the ended position first. After STATE_IDLE (post
         // stop/clear), re-prepare. Either state needs explicit recovery or
         // the queue looks stuck.
         when (player.playbackState) {
-            Player.STATE_IDLE -> player.prepare()
             Player.STATE_ENDED -> {
+                // Everything in the list has played, so there is nothing
+                // waiting to be placed among.
+                player.addMediaItem(item)
                 val newIdx = player.mediaItemCount - 1
                 if (newIdx >= 0) player.seekTo(newIdx, 0)
+            }
+            else -> {
+                player.addMediaItem(waitingPosition(call), item)
+                if (player.playbackState == Player.STATE_IDLE) player.prepare()
             }
         }
         player.playWhenReady = true
         if (!player.isPlaying) player.play()
         updatePlayingAndQueue()
         refreshDelay()
+    }
+
+    /**
+     * Where [call] goes among the calls waiting to play.
+     *
+     * Calls arrive in the order the server received them, which is not the
+     * order they happened in: a recorder uploads a transmission when it ends,
+     * several at a time, so a long one lands after the short replies that
+     * began later. Appending played the reply before the question. A waiting
+     * call is placed by its own time instead — only calls that were going to
+     * wait anyway are moved, and the one playing is never touched.
+     *
+     * Ties keep arrival order, and a call whose time cannot be read goes last.
+     */
+    private fun waitingPosition(call: CallDto): Int {
+        val count = player.mediaItemCount
+        if (count == 0) return 0
+
+        val at = parseIsoInstant(call.dateTime)?.time ?: return count
+        val firstWaiting = (player.currentMediaItemIndex.coerceAtLeast(0) + 1).coerceAtMost(count)
+
+        var index = count
+        while (index > firstWaiting) {
+            val waiting = mediaIdToQueued[player.getMediaItemAt(index - 1).mediaId]
+            val waitingAt = waiting?.call?.dateTime?.let(::parseIsoInstant)?.time ?: break
+            if (waitingAt <= at) break
+            index--
+        }
+
+        return index
     }
 
     fun playPause() {

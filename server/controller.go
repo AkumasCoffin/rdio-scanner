@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -31,29 +32,31 @@ import (
 )
 
 type Controller struct {
-	Admin       *Admin
-	Api         *Api
-	PublicApi   *PublicApi
-	Calls       *Calls
-	Config      *Config
-	Database    *Database
-	Delayer     *Delayer
-	Accesses    *Accesses
-	Apikeys     *Apikeys
-	Dirwatches  *Dirwatches
-	Downstreams *Downstreams
-	FFMpeg      *FFMpeg
-	Groups      *Groups
-	Logs        *Logs
+	Admin          *Admin
+	Api            *Api
+	PublicApi      *PublicApi
+	Calls          *Calls
+	Config         *Config
+	Database       *Database
+	Delayer        *Delayer
+	Accesses       *Accesses
+	Apikeys        *Apikeys
+	Dirwatches     *Dirwatches
+	Downstreams    *Downstreams
+	Patches        *Patches
+	FFMpeg         *FFMpeg
+	Groups         *Groups
+	Listeners      *Listeners
+	Logs           *Logs
 	Options        *Options
 	Plugins        *Plugins
 	PluginDispatch *PluginDispatch
 	PluginRpc      *PluginRpc
 	PluginStore    *PluginStore
-	Scheduler   *Scheduler
-	Stats       *Stats
-	Systems     *Systems
-	Tags        *Tags
+	Scheduler      *Scheduler
+	Stats          *Stats
+	Systems        *Systems
+	Tags           *Tags
 	// pluginFeatures caches which features each downstream advertises, so a
 	// plugin speaking a server-to-server protocol doesn't re-probe per call.
 	pluginFeatures *PluginFeatureCache
@@ -65,10 +68,10 @@ type Controller struct {
 	// that triggers it is thousands of calls deep, so an unthrottled line would
 	// write a row per call into the database the server is already behind on.
 	emitLogThrottle *LogThrottle
-	Clients            *Clients
-	Register           chan *Client
-	Unregister         chan *Client
-	Ingest             chan *Call
+	Clients         *Clients
+	Register        chan *Client
+	Unregister      chan *Client
+	Ingest          chan *Call
 	// clientEmitQueue serializes broadcasts to live WebSocket listeners so
 	// concurrent EmitCallToClients callers (single ingest goroutine + N
 	// Delayer timer goroutines) can't race each other and reorder calls on
@@ -101,20 +104,22 @@ type configCache struct {
 
 func NewController(config *Config) *Controller {
 	controller := &Controller{
-		Config:      config,
-		Accesses:    NewAccesses(),
-		Apikeys:     NewApikeys(),
-		Calls:       NewCalls(),
-		Dirwatches:  NewDirwatches(),
-		Downstreams: NewDownstreams(),
-		FFMpeg:      NewFFMpeg(),
-		Groups:      NewGroups(),
-		Logs:        NewLogs(),
-		Options:     NewOptions(),
-		Plugins:     NewPlugins(),
-		Systems:     NewSystems(),
-		Tags:        NewTags(),
-		Clients:     NewClients(),
+		Config:              config,
+		Accesses:            NewAccesses(),
+		Apikeys:             NewApikeys(),
+		Calls:               NewCalls(),
+		Dirwatches:          NewDirwatches(),
+		Downstreams:         NewDownstreams(),
+		Patches:             NewPatches(),
+		FFMpeg:              NewFFMpeg(),
+		Groups:              NewGroups(),
+		Listeners:           NewListeners(),
+		Logs:                NewLogs(),
+		Options:             NewOptions(),
+		Plugins:             NewPlugins(),
+		Systems:             NewSystems(),
+		Tags:                NewTags(),
+		Clients:             NewClients(),
 		Register:            make(chan *Client, 8192),
 		Unregister:          make(chan *Client, 8192),
 		Ingest:              make(chan *Call, 8192),
@@ -220,6 +225,65 @@ func (controller *Controller) EmitCallToClients(call *Call) {
 	}
 }
 
+// EmitPatchUpdateToClients corrects a call already sent to listeners, once its
+// siblings have joined it.
+//
+// Goes through the same queue as the call itself, so the correction cannot
+// overtake what it corrects — a listener that has not been sent the call yet
+// has nothing to apply it to and would drop it.
+func (controller *Controller) EmitPatchUpdateToClients(id uint) {
+	call, err := controller.Calls.GetCallMeta(id, controller.Database)
+	if err != nil {
+		controller.Logs.LogEvent(LogLevelError, fmt.Sprintf("controller.emitpatchupdate: %v", err))
+		return
+	}
+
+	call.Id = id
+	call.patchUpdate = true
+
+	select {
+	case controller.clientEmitQueue <- call:
+	default:
+		// Losing this costs a display the patch flag until the call is opened
+		// in search, where it is read from the record. The call itself is
+		// stored and correct either way.
+		controller.reportQueueFull("listener", call)
+	}
+}
+
+// patchDownstreamGrace is how long a patched call waits for its siblings on
+// top of its patch's own delay.
+//
+// The delay says how far apart the recorders may stamp one transmission; this
+// covers the rest — the copies are separate uploads, so they also arrive apart
+// and are ingested one after another. Small on purpose: a downstream waiting a
+// couple of seconds for a correct call is fine, a downstream waiting on every
+// patched call for a sibling that is not coming is not.
+const patchDownstreamGrace = 2 * time.Second
+
+// forwardPatchedDownstream forwards a patched call once its siblings have had
+// their chance to join it.
+//
+// Works on a copy taken here, on the ingest goroutine, because the original
+// goes on to the Delayer and the listener emit and must not be rewritten from
+// under them. Only the timer touches the copy.
+//
+// A restart inside the window drops the forward. Downstream sends have no
+// retry queue to begin with — a failed send is logged and gone — so this is
+// the same exposure a moment earlier, and the call itself is stored either
+// way.
+func (controller *Controller) forwardPatchedDownstream(call *Call, window time.Duration) {
+	forwarded := *call
+
+	time.AfterFunc(window+patchDownstreamGrace, func() {
+		if err := controller.Calls.RefreshPatchState(&forwarded, controller.Database); err != nil {
+			controller.Logs.LogEvent(LogLevelError, fmt.Sprintf("controller.forwardpatcheddownstream: %v", err))
+		}
+
+		controller.EmitCallToDownstreams(&forwarded)
+	})
+}
+
 // QueueIngest hands a call to the ingest goroutine, or says it could not.
 //
 // Every caller has something better to do than wait. The upload handler can
@@ -293,6 +357,85 @@ func (controller *Controller) PluginExposedConfig() map[string]any {
 	return exposed
 }
 
+// applyPatch records that this call belongs to a declared patch: the
+// talkgroup it arrived on joins its received list. The call stays exactly
+// where it arrived — no talkgroup is ever claimed by configuration alone.
+// The configured primary and secondary matter later, as promotion targets:
+// when a copy really arrives on one of them, the stored call moves up
+// (see homeRank). A transmission heard only on ordinary members simply
+// stays on the first one that received it.
+//
+// Displays skip the call's own talkgroup when naming its patches, so a call
+// received on a single member still reads as unpatched.
+func applyPatch(patch *Patch, call *Call) bool {
+	if patch == nil || call == nil {
+		return false
+	}
+
+	call.Patches = mergePatches(call.Patches, []uint{call.Talkgroup})
+
+	return true
+}
+
+// normalizeReportedPatches canonicalizes a call's patch list: whatever shape
+// the recorder sent, minus the call's own talkgroup.
+//
+// Recorders sometimes announce a patch that only ever covers the talkgroup the
+// call is already on — a patches list of exactly [own talkgroup]. That is an
+// announcement, not a patch: the transmission went over one talkgroup, and
+// flagging it PATCH on every display was noise. Removing the own id makes such
+// a list empty, which is the honest record; a real patch keeps its other
+// members and reads exactly as before, since every display already skips the
+// own talkgroup when naming them.
+func normalizeReportedPatches(patches any, own uint) []uint {
+	merged := mergePatches(patches, nil)
+	out := make([]uint, 0, len(merged))
+
+	for _, id := range merged {
+		if id != own {
+			out = append(out, id)
+		}
+	}
+
+	return out
+}
+
+// mergePatches folds the declared members of a patch into whatever the
+// recorder already reported, so a call that is both externally patched and
+// covered by a configured patch keeps both sets rather than losing one.
+func mergePatches(existing any, members []uint) []uint {
+	seen := map[uint]bool{}
+	merged := []uint{}
+
+	add := func(id uint) {
+		if id == 0 || seen[id] {
+			return
+		}
+
+		seen[id] = true
+		merged = append(merged, id)
+	}
+
+	switch v := existing.(type) {
+	case []uint:
+		for _, id := range v {
+			add(id)
+		}
+	case []any:
+		for _, f := range v {
+			if id, ok := jsonUint(f); ok {
+				add(id)
+			}
+		}
+	}
+
+	for _, id := range members {
+		add(id)
+	}
+
+	return merged
+}
+
 func (controller *Controller) IngestCall(call *Call) {
 	var (
 		err        error
@@ -319,6 +462,22 @@ func (controller *Controller) IngestCall(call *Call) {
 
 	logError := func(err error) {
 		controller.Logs.LogEvent(LogLevelError, fmt.Sprintf("controller.ingestcall: %v", err.Error()))
+	}
+
+	// The names the upload carried, read before a plugin or the stored
+	// configuration can replace them. Only used to explain a rejection.
+	sent := ""
+	if v, ok := call.systemLabel.(string); ok && v != "" {
+		sent += fmt.Sprintf(" system %q", v)
+	}
+	if v, ok := call.talkgroupLabel.(string); ok && v != "" {
+		sent += fmt.Sprintf(" talkgroup %q", v)
+	}
+	if v, ok := call.talkgroupGroup.(string); ok && v != "" {
+		sent += fmt.Sprintf(" group %q", v)
+	}
+	if sent != "" {
+		sent = " (uploaded as" + sent + ")"
 	}
 
 	// First sight of the call, before anything has been resolved about it. A
@@ -507,8 +666,13 @@ func (controller *Controller) IngestCall(call *Call) {
 
 		switch v := call.units.(type) {
 		case *Units:
-			if v != nil {
-				populated = system.Units.Merge(v)
+			// Or-ed in, not assigned. Assigning threw away everything
+			// decided above: a call that created a talkgroup while carrying
+			// only units already known set this back to false, so the new
+			// talkgroup was never written or sent to listeners and was gone
+			// at the next restart.
+			if v != nil && system.Units.Merge(v) {
+				populated = true
 			}
 		}
 	}
@@ -528,7 +692,13 @@ func (controller *Controller) IngestCall(call *Call) {
 	}
 
 	if system == nil || talkgroup == nil {
-		logCall(call, LogLevelWarn, "no matching system/talkgroup")
+		// What the uploader called them, when it said. A forwarding rdio sends
+		// the labels from its own configuration beside the numbers, so a
+		// number that does not match here can be told apart: labels that
+		// belong to the number mean the sender really holds the call under
+		// it, and labels that belong to another system mean the number was
+		// changed, or mixed with another call's, on the way.
+		logCall(call, LogLevelWarn, "no matching system/talkgroup"+sent)
 		return
 	}
 
@@ -541,7 +711,130 @@ func (controller *Controller) IngestCall(call *Call) {
 		return
 	}
 
-	if !controller.Options.DisableDuplicateDetection {
+	// A patch makes several talkgroups one conversation, so the transmission
+	// arrives once per member and only one copy should be kept. Refiling every
+	// copy onto the patch's primary is what lets the ordinary duplicate check
+	// collapse them — the second copy is now a duplicate of the first in the
+	// plainest sense. Listing the members as patches is what puts the survivor
+	// on the livefeed of anyone holding any member talkgroup, flags it on the
+	// LCD, and carries it downstream, exactly as a recorder-reported patch does.
+	patched := false
+
+	// How far apart this patch's recorders may stamp one transmission, kept
+	// for the downstream forward below, which has to outwait it.
+	patchDelay := uint(0)
+
+	// Kept from before the refile below, so a copy that turns out to be a
+	// duplicate can still say which talkgroup carried it.
+	arrivedOn := call.Talkgroup
+
+	// The call keeps its own talkgroup and naming — a patch never refiles by
+	// decree, so there is nothing to rename here. See applyPatch.
+	if patch, ok := controller.Patches.GetPatch(call.System, call.Talkgroup); ok {
+		patched = applyPatch(patch, call)
+		patchDelay = patch.Delay
+	}
+
+	// Patch collapsing is not duplicate detection — one is "this conversation
+	// reached me several ways", the other "this recording reached me twice" —
+	// so it neither uses the duplicate window nor obeys the switch that turns
+	// duplicate detection off. It answers only for the patch's other
+	// talkgroups; what a talkgroup does on its own is still the duplicate
+	// check's business, and is asked below.
+	collapsed := false
+
+	if patched {
+		patch, _ := controller.Patches.GetPatch(call.System, arrivedOn)
+
+		if id, storedOn, found := controller.Calls.GetPatchDuplicate(call, patch.Talkgroups, patch.Delay, controller.Database); found {
+			collapsed = true
+
+			if !controller.PluginDispatch.KeepDuplicate(call) {
+				// The copy is dropped, but the talkgroup it arrived on is not:
+				// it joins the stored call, which is the whole record of which
+				// channels carried this transmission.
+				joined := true
+
+				if err := controller.Calls.AddPatch(id, arrivedOn, controller.Database); err != nil {
+					logError(err)
+					joined = false
+				}
+
+				// A copy really arrived on a more important home than the one
+				// the call sits on: the call moves up. This is the only way a
+				// call ever lands on the primary or secondary — a genuine
+				// receipt, never the patch's say-so.
+				if patch.homeRank(arrivedOn) > patch.homeRank(storedOn) {
+					if err := controller.Calls.PromoteCall(id, arrivedOn, controller.Database); err != nil {
+						logError(err)
+					} else {
+						logCall(call, LogLevelInfo, fmt.Sprintf("patched call promoted to talkgroup %v", arrivedOn))
+					}
+				}
+
+				// Listeners were sent this call before its siblings existed,
+				// so what they are showing is a moment out of date: it now
+				// names a talkgroup it did not name then, and may have moved
+				// to another one. Without this the patch only ever appears in
+				// search, where the record is read fresh.
+				if joined {
+					controller.EmitPatchUpdateToClients(id)
+				}
+
+				logCall(call, LogLevelInfo, fmt.Sprintf("patched call already received, adding talkgroup %v", arrivedOn))
+
+				return
+			}
+
+			logCall(call, LogLevelInfo, "duplicate kept by plugin")
+		}
+	}
+
+	// Auto detection: the same radio on two talkgroups of one system at the
+	// same moment is a patch nobody declared. It only answers for talkgroups
+	// no configured patch covers — a declared patch knows its members, its
+	// ranking and its recorders' spread, and wins on both sides of the match.
+	// The first copy to arrive keeps the call; there is no ranking to promote
+	// by. See GetAutoPatchDuplicate.
+	autoPatchable := false
+
+	if !patched && controller.Options.AutoDetectPatches {
+		if source, ok := callIdAsUint(call.Source); ok && source > 0 {
+			autoPatchable = true
+
+			configured := func(talkgroup uint) bool {
+				_, ok := controller.Patches.GetPatch(call.System, talkgroup)
+				return ok
+			}
+
+			if id, storedOn, found := controller.Calls.GetAutoPatchDuplicate(call, controller.Options.DuplicateDetectionTimeFrame, configured, controller.Database); found {
+				collapsed = true
+
+				if !controller.PluginDispatch.KeepDuplicate(call) {
+					if err := controller.Calls.AddPatch(id, arrivedOn, controller.Database); err != nil {
+						logError(err)
+					} else {
+						// See the configured patch above: listeners already
+						// hold the first copy, without this talkgroup on it.
+						controller.EmitPatchUpdateToClients(id)
+					}
+
+					logCall(call, LogLevelInfo, fmt.Sprintf("patch detected with talkgroup %v (same radio id %v), adding talkgroup %v", storedOn, source, arrivedOn))
+
+					return
+				}
+
+				logCall(call, LogLevelInfo, "duplicate kept by plugin")
+			}
+		}
+	}
+
+	// Runs for a patched talkgroup as well as an ordinary one. A patch says
+	// what to do with the same transmission arriving on its other members; it
+	// says nothing about one talkgroup delivering the same recording twice,
+	// and skipping this for patched calls left those talkgroups with no
+	// duplicate protection at all.
+	if !collapsed && !controller.Options.DisableDuplicateDetection {
 		if controller.Calls.CheckDuplicate(call, controller.Options.DuplicateDetectionTimeFrame, controller.Database) {
 			// Core has decided to reject. A plugin may overrule that, which is
 			// what makes a smarter duplicate rule possible without replacing the
@@ -550,11 +843,24 @@ func (controller *Controller) IngestCall(call *Call) {
 			// detection for the whole server.
 			if !controller.PluginDispatch.KeepDuplicate(call) {
 				logCall(call, LogLevelWarn, "duplicate call rejected")
+
 				return
 			}
 
 			logCall(call, LogLevelInfo, "duplicate kept by plugin")
 		}
+	}
+
+	// A manually patched call curates its own received list — the home is in
+	// it on purpose, as the record that the home really received a copy, and
+	// displays already skip the call's own talkgroup. Externally reported
+	// lists are reduced to what they actually say: the other talkgroups this
+	// transmission went over. See the function comment for why a list naming
+	// only the call's own talkgroup becomes no patch.
+	if !patched {
+		call.Patches = normalizeReportedPatches(call.Patches, call.Talkgroup)
+	} else {
+		call.Patches = mergePatches(call.Patches, nil)
 	}
 
 	// A plugin may take over conversion entirely — a different encoder, a
@@ -604,7 +910,25 @@ func (controller *Controller) IngestCall(call *Call) {
 		// downstreams receive calls at near-real-time, which matters for
 		// plugin protocols that push a follow-up (a transcript, say) and would
 		// otherwise race their own call upload.
-		controller.EmitCallToDownstreams(call)
+		//
+		// A patched call is the exception, and waits for its siblings. There
+		// is only one chance to tell a downstream about a call — it is an
+		// upload, not a record the upstream can revise — so forwarding at
+		// once sends a call that names a single talkgroup and sits on
+		// whichever one happened to arrive first. The downstream then shows
+		// the transmission unpatched, on the wrong talkgroup, with no way to
+		// learn better.
+		//
+		// With auto detection on, any call carrying a radio id may yet turn
+		// out to be patched, so those wait too — for the same window the
+		// detection matches within.
+		if patched {
+			controller.forwardPatchedDownstream(call, time.Duration(patchDelay)*time.Second)
+		} else if autoPatchable {
+			controller.forwardPatchedDownstream(call, time.Duration(controller.Options.DuplicateDetectionTimeFrame)*time.Millisecond)
+		} else {
+			controller.EmitCallToDownstreams(call)
+		}
 
 		// Now that the call has an id, plugins can key their own tables to it.
 		// This is the hook most plugins actually want, and it is where anything
@@ -767,8 +1091,13 @@ func (controller *Controller) ProcessMessageCommandListCall(client *Client, mess
 		// returns an empty result rather than an error, because a search that a
 		// plugin decided not to answer is not a failure of the request.
 		if !controller.PluginDispatch.FilterSearch(&searchOptions, client) {
+			// With the options echoed back, as every other answer has them.
+			// Left out they serialise as null, which the Android app cannot
+			// decode into its options object — it drops the connection and
+			// reconnects into the same answer.
 			client.enqueue(&Message{Command: MessageCommandListCall, Payload: &CallsSearchResults{
 				Count:   0,
+				Options: &searchOptions,
 				Results: []CallsSearchResult{},
 			}})
 			return nil
@@ -813,38 +1142,60 @@ func (controller *Controller) ProcessMessageCommandPin(client *Client, message *
 			// plugin never invalidates the accounts already configured.
 			found, _ := controller.Accesses.GetAccess(code)
 
+			// Every refusal below leaves the connection holding no access at
+			// all, including one it was granted earlier.
+			//
+			// The grant used to be attached to the connection first and
+			// checked afterwards, and the gate in ProcessMessage only asks
+			// whether one is attached. So an expired code, a code over its
+			// connection limit and a locked-out code were all answered with a
+			// refusal the client was free to ignore: ask for the config next
+			// and it arrived, with the live feed, search and audio behind it.
+			// And a code deleted by the admin kept working for whoever was
+			// already connected with it, because failing the fresh prompt
+			// took nothing away.
+			refuse := func(command string) error {
+				client.Access = &Access{}
+				client.enqueue(&Message{Command: command})
+				return nil
+			}
+
 			access, allowed := controller.PluginDispatch.CheckAccess(code, client.GetRemoteAddr(), found)
 			if !allowed {
 				controller.Logs.LogEvent(LogLevelWarn, fmt.Sprintf("invalid access code %s for ip %s", code, client.GetRemoteAddr()))
-				client.enqueue(&Message{Command: MessageCommandPin})
-				return nil
+				return refuse(MessageCommandPin)
 			}
 
 			// Re-scope now the client has a real identity: the grant it just
 			// authenticated with is a different question from what that grant
 			// should be allowed to see.
-			client.Access = controller.PluginDispatch.ScopeAccess(access, client.GetRemoteAddr(), true)
+			granted := controller.PluginDispatch.ScopeAccess(access, client.GetRemoteAddr(), true)
 
 			if client.AuthCount == maxAuthCount {
-				controller.Logs.LogEvent(LogLevelWarn, fmt.Sprintf("locked access for ident %s locked", client.Access.Ident))
-				client.enqueue(&Message{Command: MessageCommandPin})
-				return nil
+				controller.Logs.LogEvent(LogLevelWarn, fmt.Sprintf("locked access for ident %s locked", granted.Ident))
+				return refuse(MessageCommandPin)
 			}
 
-			if client.Access.HasExpired() {
-				controller.Logs.LogEvent(LogLevelWarn, fmt.Sprintf("expired access for ident %s", client.Access.Ident))
-				client.enqueue(&Message{Command: MessageCommandExpired})
-				return nil
+			if granted.HasExpired() {
+				controller.Logs.LogEvent(LogLevelWarn, fmt.Sprintf("expired access for ident %s", granted.Ident))
+				return refuse(MessageCommandExpired)
 			}
 
-			switch v := client.Access.Limit.(type) {
+			// How many others are connected on this code, not counting the
+			// one asking. Counting it made the limit mean two things: a new
+			// connection was not on the list yet, so a limit of one admitted
+			// two; a seated connection answering a fresh prompt was, so after
+			// any config change every listener at the limit found itself over
+			// it and all of them were refused together.
+			switch v := granted.Limit.(type) {
 			case uint:
-				if controller.Clients.AccessCount(client) > int(v) {
-					controller.Logs.LogEvent(LogLevelWarn, fmt.Sprintf("too many concurrent connections for ident %s, limit is %d", client.Access.Ident, client.Access.Limit))
-					client.enqueue(&Message{Command: MessageCommandMax})
-					return nil
+				if controller.Clients.OthersOnAccess(client, granted) >= int(v) {
+					controller.Logs.LogEvent(LogLevelWarn, fmt.Sprintf("too many concurrent connections for ident %s, limit is %d", granted.Ident, granted.Limit))
+					return refuse(MessageCommandMax)
 				}
 			}
+
+			client.Access = granted
 		}
 
 		client.AuthCount = 0
@@ -959,6 +1310,10 @@ func (controller *Controller) Start() error {
 	if err = controller.Dirwatches.Read(controller.Database); err != nil {
 		return err
 	}
+	if err = controller.Patches.Read(controller.Database); err != nil {
+		return err
+	}
+
 	if err = controller.Downstreams.Read(controller.Database); err != nil {
 		return err
 	}
@@ -1014,6 +1369,14 @@ func (controller *Controller) Start() error {
 	// into the channel buffer with no consumer.
 	go func() {
 		for call := range controller.clientEmitQueue {
+			// A correction to a call already sent, not a call to play: no
+			// audio, no plugin fields, no emit filtering — just the record as
+			// it now stands, put on the displays already showing it.
+			if call.patchUpdate {
+				controller.Clients.EmitPatchUpdate(call, controller.Accesses.IsRestricted())
+				continue
+			}
+
 			// Fill in plugin-contributed fields on the way out, so a value a
 			// plugin has already computed reaches the live feed — and Android,
 			// which reads those fields inline off the call payload.
@@ -1056,8 +1419,15 @@ func (controller *Controller) Start() error {
 		// shutdown, and the database closed by the process dying rather than
 		// by us.
 		signal.Notify(c, os.Interrupt, syscall.SIGTERM)
-		<-c
-		controller.Terminate()
+
+		// Keep receiving rather than handling one signal and blocking in
+		// Terminate. Registering for a signal takes away the runtime's
+		// default kill behaviour, so a second Ctrl+C only means anything if
+		// something is still listening for it; Terminate gets its own
+		// goroutine so this loop stays free to pick that second one up.
+		for range c {
+			go controller.Terminate()
+		}
 	}()
 
 	go func() {
@@ -1067,14 +1437,45 @@ func (controller *Controller) Start() error {
 		}
 	}()
 
+	// Rebuild anything the calls table is missing, in the background.
+	//
+	// Not during NewDatabase: a CONCURRENTLY build on a large table takes
+	// minutes, and the boot would sit there not serving while it ran. The
+	// warning printed back there says what is wrong immediately; this puts it
+	// right without holding anything up.
+	go controller.Database.ReconcileSchema()
+
 	// Keep the unscoped search metadata (dateStart/dateStop/count) warm so the
 	// first user hit never waits on a cold count(*) over the whole table.
 	go func() {
 		controller.Calls.WarmSearchMeta(controller.Database)
-		ticker := time.NewTicker(10 * time.Second)
+
+		// Re-warmed a little before the cache expires, rather than every ten
+		// seconds. The warm runs a count(*) over the whole table, so at the
+		// old interval a large database spent a good part of every minute
+		// counting its own rows for a number nobody had asked for.
+		ticker := time.NewTicker(callsSearchMetaTTL - 15*time.Second)
 		defer ticker.Stop()
 		for range ticker.C {
 			controller.Calls.WarmSearchMeta(controller.Database)
+		}
+	}()
+
+	// Sample the listener count once a minute for the stats charts. The count
+	// is read before the insert so the Clients lock is never held across a
+	// database call. No stop channel: Terminate exits the process, same as
+	// every other background goroutine here.
+	go func() {
+		sample := func() {
+			if err := controller.Listeners.Sample(controller.Database, controller.Clients.CountListeners()); err != nil {
+				controller.Logs.LogEvent(LogLevelError, err.Error())
+			}
+		}
+		sample()
+		ticker := time.NewTicker(listenerSampleInterval)
+		defer ticker.Stop()
+		for range ticker.C {
+			sample()
 		}
 	}()
 
@@ -1131,18 +1532,160 @@ func (controller *Controller) Start() error {
 	return nil
 }
 
+// terminateTimeout bounds how long a shutdown waits for cleanup.
+//
+// The known offender is plugin shutdown. PluginRuntime.Stop allows a runtime
+// up to 5s to run its shutdown handlers and another 5s to stop its event
+// loop, and Plugins.Stop walks the plugins one at a time — so a few loaded
+// plugins can hold the process for tens of seconds. That only bites once the
+// server has been up long enough for plugins to be running, which is why
+// stopping it seconds after startup always felt fine.
+//
+// The bound is deliberately on the whole of cleanup rather than on any one
+// step: whatever blocks next gets the same treatment without anyone having to
+// predict it first.
+const terminateTimeout = 5 * time.Second
+
+// terminating makes a second signal mean "now", so an operator who sees a
+// stop take longer than expected can press Ctrl+C again and get out.
+var terminating atomic.Bool
+
 func (controller *Controller) Terminate() {
-	controller.Dirwatches.Stop()
-
-	// Stop plugins before closing the database — a shutdown handler that wants
-	// to flush state needs its tables to still be reachable.
-	controller.Plugins.Stop(controller)
-
-	if err := controller.Database.Sql.Close(); err != nil {
-		log.Println(err)
+	if !terminating.CompareAndSwap(false, true) {
+		log.Println("second signal received, exiting immediately")
+		os.Exit(1)
 	}
+
+	controller.shutdown()
 
 	log.Println("terminated")
 
 	os.Exit(0)
+}
+
+// Restart shuts the server down cleanly and re-executes it.
+//
+// It goes through the same bounded cleanup a Ctrl+C does, rather than
+// re-executing straight away: on Unix restartSelf is syscall.Exec, which
+// replaces the process image on the spot. Plugins would never get their
+// shutdown handlers and the database would be dropped mid-connection —
+// invisible most of the time, and data a plugin meant to flush the rest of
+// it.
+//
+// Never returns: the process is either replaced or exits.
+// Restart re-executes the server, optionally at a caller-supplied path.
+//
+// The path matters more than it looks. An update applies by renaming the
+// running binary to <exe>.old and the download into its place, and on Linux
+// os.Executable() reads /proc/self/exe, which follows the *inode* — so after
+// that rename it reports <exe>.old, and re-execing it faithfully brings the
+// old version back up. Same PID, same banner, no error: an update that looks
+// like it worked and did nothing. So the update path passes the name it
+// captured before the swap, and only a plain restart resolves its own.
+func (controller *Controller) Restart(target ...string) {
+	if !terminating.CompareAndSwap(false, true) {
+		log.Println("already shutting down; ignoring the restart request")
+		return
+	}
+
+	var (
+		exe string
+		err error
+	)
+
+	if len(target) > 0 && target[0] != "" {
+		exe = target[0]
+	} else if exe, err = os.Executable(); err != nil {
+		// Nothing to re-exec. Better to stop than to carry on in a state the
+		// operator has already been told is restarting; a supervisor brings it
+		// back, and one without a supervisor sees the reason in the log.
+		log.Printf("restart: cannot find my own executable (%v); exiting instead", err)
+		controller.shutdown()
+		os.Exit(1)
+	}
+
+	exe = restartTarget(exe)
+
+	controller.shutdown()
+
+	log.Printf("restarting into %s", exe)
+
+	restartSelf(exe)
+}
+
+// restartTarget picks the binary to come back up as.
+//
+// Ordinarily that is the path handed in. The exception is a process already
+// living on <exe>.old — the state the bug above used to leave behind — where
+// the real binary is sitting next to it under the un-suffixed name. Preferring
+// the sibling is what lets such a process climb out at its next restart
+// instead of re-execing the old version forever.
+func restartTarget(exe string) string {
+	const suffix = ".old"
+
+	if !strings.HasSuffix(exe, suffix) {
+		return exe
+	}
+
+	sibling := strings.TrimSuffix(exe, suffix)
+
+	if info, err := os.Stat(sibling); err == nil && !info.IsDir() {
+		log.Printf("restart: running from %s; coming back up as %s instead", exe, sibling)
+
+		return sibling
+	}
+
+	return exe
+}
+
+// shutdown runs the bounded cleanup and reports what it was doing if the
+// deadline beat it.
+func (controller *Controller) shutdown() {
+	var phase atomic.Value
+	phase.Store("starting")
+
+	if !runWithTimeout(func() { controller.terminateWork(&phase) }, terminateTimeout) {
+		log.Printf("shutdown gave up after %s while %v; continuing anyway", terminateTimeout, phase.Load())
+	}
+}
+
+// terminateWork is the cleanup itself, separated from the exit so it can be
+// bounded (and tested) without taking the process down.
+//
+// Each step records what it is about to do, so if the deadline fires the last
+// recorded phase names the step that hung — otherwise a stuck shutdown tells
+// you only that it was stuck, and whoever debugs it next starts from nothing.
+func (controller *Controller) terminateWork(phase *atomic.Value) {
+	phase.Store("stopping directory watchers")
+	controller.Dirwatches.Stop()
+
+	// Stop plugins before closing the database — a shutdown handler that wants
+	// to flush state needs its tables to still be reachable.
+	phase.Store("stopping plugins")
+	controller.Plugins.Stop(controller)
+
+	phase.Store("closing the database")
+	if err := controller.Database.Sql.Close(); err != nil {
+		log.Println(err)
+	}
+
+	phase.Store("done")
+}
+
+// runWithTimeout reports whether work finished within the timeout. Work that
+// overruns is abandoned, not cancelled — the caller is on its way out.
+func runWithTimeout(work func(), timeout time.Duration) bool {
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		work()
+	}()
+
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
 }

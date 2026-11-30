@@ -29,9 +29,22 @@ type Options struct {
 	AfsSystems                  string `json:"afsSystems"`
 	AudioConversion             uint   `json:"audioConversion"`
 	AutoPopulate                bool   `json:"autoPopulate"`
+	// AutoDetectPatches collapses two calls on different talkgroups of one
+	// system into a single patched call when they carry the same radio id and
+	// are stamped within the duplicate detection time frame of each other.
+	// Off by default. A talkgroup in a configured patch is left to that patch.
+	AutoDetectPatches           bool   `json:"autoDetectPatches"`
 	Branding                    string `json:"branding"`
 	DimmerDelay                 uint   `json:"dimmerDelay"`
 	DisableDuplicateDetection   bool   `json:"disableDuplicateDetection"`
+	// DualLed enables a second LED color per system/talkgroup (#10): the admin
+	// editors show a second color selector and the main screen renders a
+	// second LED. Off by default so stock-looking setups stay stock-looking.
+	DualLed                     bool   `json:"dualLed"`
+	// WigWagLed makes the dual LED's halves alternate like a lightbar while a
+	// call plays. Only meaningful when DualLed is on; the admin UI hides the
+	// toggle otherwise.
+	WigWagLed                   bool   `json:"wigWagLed"`
 	DuplicateDetectionTimeFrame uint   `json:"duplicateDetectionTimeFrame"`
 	Email                       string `json:"email"`
 	KeypadBeeps                 string `json:"keypadBeeps"`
@@ -41,6 +54,10 @@ type Options struct {
 	LogPruneDays                uint   `json:"logPruneDays"`
 	LogPruneCount               uint   `json:"logPruneCount"`
 	SearchPatchedTalkgroups     bool   `json:"searchPatchedTalkgroups"`
+	// ShowListenerStats exposes the listener-count history charts on the
+	// public stats endpoint. Off by default — admins always see them via
+	// /api/admin/stats regardless.
+	ShowListenerStats           bool   `json:"showListenerStats"`
 	ShowListenersCount          bool   `json:"showListenersCount"`
 	SortByGroups               bool   `json:"sortByGroups"`
 	SortByTags                 bool   `json:"sortByTags"`
@@ -81,6 +98,23 @@ func NewOptions() *Options {
 	}
 }
 
+// GetShowListenerStats reads the option under the mutex. The admin save
+// rewrites this struct in place (FromMap/Read hold the mutex), so request
+// handlers reading it lock-free would race the save.
+func (options *Options) GetShowListenerStats() bool {
+	options.mutex.Lock()
+	defer options.mutex.Unlock()
+	return options.ShowListenerStats
+}
+
+// GetSortLens returns the SortByGroups/SortByTags pair under the mutex —
+// same reasoning as GetShowListenerStats, read from the stats build path.
+func (options *Options) GetSortLens() (byGroups bool, byTags bool) {
+	options.mutex.Lock()
+	defer options.mutex.Unlock()
+	return options.SortByGroups, options.SortByTags
+}
+
 // FromMap overlays any fields present in m onto the current options.
 // Missing fields are intentionally left alone so a partial payload from
 // the admin UI cannot accidentally reset unrelated settings.
@@ -107,6 +141,7 @@ func (options *Options) FromMap(m map[string]any) *Options {
 	setStr("afsSystems", &options.AfsSystems)
 	setUint("audioConversion", &options.AudioConversion)
 	setBool("autoPopulate", &options.AutoPopulate)
+	setBool("autoDetectPatches", &options.AutoDetectPatches)
 	setStr("branding", &options.Branding)
 	setUint("dimmerDelay", &options.DimmerDelay)
 
@@ -120,6 +155,8 @@ func (options *Options) FromMap(m map[string]any) *Options {
 	}
 
 	setBool("disableDuplicateDetection", &options.DisableDuplicateDetection)
+	setBool("dualLed", &options.DualLed)
+	setBool("wigWagLed", &options.WigWagLed)
 	setUint("duplicateDetectionTimeFrame", &options.DuplicateDetectionTimeFrame)
 	setStr("email", &options.Email)
 	setStr("keypadBeeps", &options.KeypadBeeps)
@@ -129,6 +166,7 @@ func (options *Options) FromMap(m map[string]any) *Options {
 	setUint("logPruneDays", &options.LogPruneDays)
 	setUint("logPruneCount", &options.LogPruneCount)
 	setBool("searchPatchedTalkgroups", &options.SearchPatchedTalkgroups)
+	setBool("showListenerStats", &options.ShowListenerStats)
 	setBool("showListenersCount", &options.ShowListenersCount)
 	setBool("sortByGroups", &options.SortByGroups)
 	setBool("sortByTags", &options.SortByTags)
@@ -161,9 +199,12 @@ func (options *Options) optionKeyValuePairs() []struct {
 		{"afsSystems", options.AfsSystems},
 		{"audioConversion", options.AudioConversion},
 		{"autoPopulate", options.AutoPopulate},
+		{"autoDetectPatches", options.AutoDetectPatches},
 		{"branding", options.Branding},
 		{"dimmerDelay", options.DimmerDelay},
 		{"disableDuplicateDetection", options.DisableDuplicateDetection},
+		{"dualLed", options.DualLed},
+		{"wigWagLed", options.WigWagLed},
 		{"duplicateDetectionTimeFrame", options.DuplicateDetectionTimeFrame},
 		{"email", options.Email},
 		{"keypadBeeps", options.KeypadBeeps},
@@ -173,6 +214,7 @@ func (options *Options) optionKeyValuePairs() []struct {
 		{"logPruneDays", options.LogPruneDays},
 		{"logPruneCount", options.LogPruneCount},
 		{"searchPatchedTalkgroups", options.SearchPatchedTalkgroups},
+		{"showListenerStats", options.ShowListenerStats},
 		{"showListenersCount", options.ShowListenersCount},
 		{"sortByGroups", options.SortByGroups},
 		{"sortByTags", options.SortByTags},
@@ -197,12 +239,53 @@ func (options *Options) Read(db *Database) error {
 	options.mutex.Lock()
 	defer options.mutex.Unlock()
 
+	// Everything is fetched before anything is changed, and a failure leaves
+	// the options exactly as they were.
+	//
+	// This used to install the defaults first and then run one query per
+	// setting, ignoring every error — and report success regardless. A read
+	// that failed part way, which only takes the database being briefly
+	// unavailable during a config save or a password change, therefore left
+	// the server running on defaults: the admin password "rdio-scanner",
+	// seven days of retention whatever was configured — applied by the next
+	// prune — and the next save wrote those defaults back as the truth.
+	rows, err := db.Query("select `key`, `val` from `rdioScannerConfigs`")
+	if err != nil {
+		return fmt.Errorf("options.read: %v", err)
+	}
+
+	all := map[string]string{}
+	for rows.Next() {
+		var k, v string
+		if err = rows.Scan(&k, &v); err != nil {
+			break
+		}
+		all[k] = v
+	}
+	if err == nil {
+		err = rows.Err()
+	}
+	rows.Close()
+
+	if err != nil {
+		return fmt.Errorf("options.read: %v", err)
+	}
+
+	// Stands in for the per-setting queries that used to be here.
+	lookup := func(key string) (string, error) {
+		if v, ok := all[key]; ok {
+			return v, nil
+		}
+		return "", sql.ErrNoRows
+	}
+
 	defaultPassword, _ = bcrypt.GenerateFromPassword([]byte(defaults.adminPassword), bcrypt.DefaultCost)
 
 	options.adminPassword = string(defaultPassword)
 	options.adminPasswordNeedChange = defaults.adminPasswordNeedChange
 	options.AudioConversion = defaults.options.audioConversion
 	options.AutoPopulate = defaults.options.autoPopulate
+	options.AutoDetectPatches = false
 	options.DimmerDelay = defaults.options.dimmerDelay
 	options.DisableDuplicateDetection = defaults.options.disableDuplicateDetection
 	options.DuplicateDetectionTimeFrame = defaults.options.duplicateDetectionTimeFrame
@@ -213,6 +296,7 @@ func (options *Options) Read(db *Database) error {
 	options.LogPruneDays = defaults.options.logPruneDays
 	options.LogPruneCount = defaults.options.logPruneCount
 	options.SearchPatchedTalkgroups = defaults.options.searchPatchedTalkgroups
+	options.ShowListenerStats = defaults.options.showListenerStats
 	options.ShowListenersCount = defaults.options.showListenersCount
 	options.SortByGroups = defaults.options.sortByGroups
 	options.SortByTags = defaults.options.sortByTags
@@ -220,14 +304,14 @@ func (options *Options) Read(db *Database) error {
 	options.TagsToggle = defaults.options.tagsToggle
 	options.UpdatePrereleases = false
 
-	err = db.QueryRow("select `val` from `rdioScannerConfigs` where `key` = 'adminPassword'").Scan(&s)
+	s, err = lookup("adminPassword")
 	if err == nil {
 		if err = json.Unmarshal([]byte(s), &s); err == nil {
 			options.adminPassword = s
 		}
 	}
 
-	err = db.QueryRow("select `val` from `rdioScannerConfigs` where `key` = 'adminPasswordNeedChange'").Scan(&s)
+	s, err = lookup("adminPasswordNeedChange")
 	if err == nil {
 		var b bool
 		if err = json.Unmarshal([]byte(s), &b); err == nil {
@@ -236,16 +320,13 @@ func (options *Options) Read(db *Database) error {
 	}
 
 	// Load each option from its own row. Missing rows keep the defaults set above.
-	rows, err := db.Query("select `key`, `val` from `rdioScannerConfigs` where `key` like 'option.%'")
-	if err == nil {
+	{
 		stored := map[string]string{}
-		for rows.Next() {
-			var k, v string
-			if err := rows.Scan(&k, &v); err == nil {
+		for k, v := range all {
+			if strings.HasPrefix(k, optionRowPrefix) {
 				stored[strings.TrimPrefix(k, optionRowPrefix)] = v
 			}
 		}
-		rows.Close()
 
 		applyStr := func(key string, dest *string) {
 			if raw, ok := stored[key]; ok {
@@ -275,9 +356,12 @@ func (options *Options) Read(db *Database) error {
 		applyStr("afsSystems", &options.AfsSystems)
 		applyUint("audioConversion", &options.AudioConversion)
 		applyBool("autoPopulate", &options.AutoPopulate)
+		applyBool("autoDetectPatches", &options.AutoDetectPatches)
 		applyStr("branding", &options.Branding)
 		applyUint("dimmerDelay", &options.DimmerDelay)
 		applyBool("disableDuplicateDetection", &options.DisableDuplicateDetection)
+		applyBool("dualLed", &options.DualLed)
+		applyBool("wigWagLed", &options.WigWagLed)
 		applyUint("duplicateDetectionTimeFrame", &options.DuplicateDetectionTimeFrame)
 		applyStr("email", &options.Email)
 		applyStr("keypadBeeps", &options.KeypadBeeps)
@@ -287,6 +371,7 @@ func (options *Options) Read(db *Database) error {
 		applyUint("logPruneDays", &options.LogPruneDays)
 		applyUint("logPruneCount", &options.LogPruneCount)
 		applyBool("searchPatchedTalkgroups", &options.SearchPatchedTalkgroups)
+		applyBool("showListenerStats", &options.ShowListenerStats)
 		applyBool("showListenersCount", &options.ShowListenersCount)
 		applyBool("sortByGroups", &options.SortByGroups)
 		applyBool("sortByTags", &options.SortByTags)
@@ -303,7 +388,7 @@ func (options *Options) Read(db *Database) error {
 		applyStr("pluginRepos", &options.PluginRepos)
 	}
 
-	err = db.QueryRow("select `val` from `rdioScannerConfigs` where `key` = 'secret'").Scan(&s)
+	s, err = lookup("secret")
 	if err == nil {
 		if err = json.Unmarshal([]byte(s), &s); err == nil {
 			options.secret = s

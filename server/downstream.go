@@ -20,6 +20,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -61,9 +62,8 @@ func (downstream *Downstream) FromMap(m map[string]any) *Downstream {
 
 	switch v := m["systems"].(type) {
 	case []any:
-		if b, err := json.Marshal(v); err == nil {
-			downstream.Systems = string(b)
-		}
+		// Kept as a list: see Apikey.FromMap.
+		downstream.Systems = v
 	case string:
 		downstream.Systems = v
 	}
@@ -354,6 +354,13 @@ func (downstream *Downstream) Send(call *Call) error {
 		req.Header.Set("User-Agent", "Rdio-Scanner")
 
 		if res, err := c.Do(req); err == nil {
+			// Read to the end and closed, which is what returns the
+			// connection for the next call. Left open, every forwarded call
+			// dialled a fresh connection — a TLS handshake each time — and
+			// its predecessor lingered until the 30-second timeout reaped it.
+			defer res.Body.Close()
+			io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
+
 			if res.StatusCode != http.StatusOK {
 				return formatError(fmt.Errorf("bad status: %s", res.Status))
 			}
@@ -412,7 +419,8 @@ func (downstreams *Downstreams) Read(db *Database) error {
 	downstreams.mutex.Lock()
 	defer downstreams.mutex.Unlock()
 
-	downstreams.List = []*Downstream{}
+	// Built aside and swapped in on success: see Groups.Read.
+	list := []*Downstream{}
 
 	formatError := func(err error) error {
 		return fmt.Errorf("downstreams.read: %v", err)
@@ -449,7 +457,11 @@ func (downstreams *Downstreams) Read(db *Database) error {
 			continue
 		}
 
-		downstreams.List = append(downstreams.List, downstream)
+		list = append(list, downstream)
+	}
+
+	if err == nil {
+		err = rows.Err()
 	}
 
 	rows.Close()
@@ -457,6 +469,8 @@ func (downstreams *Downstreams) Read(db *Database) error {
 	if err != nil {
 		return formatError(err)
 	}
+
+	downstreams.List = list
 
 	return nil
 }
@@ -511,7 +525,8 @@ func (downstreams *Downstreams) Write(db *Database) error {
 		}
 		remove := true
 		for _, downstream := range downstreams.List {
-			if downstream.Id == nil || downstream.Id == rowId {
+			// See Accesses.Write: a new entry must not keep every old row.
+			if downstream.Id == rowId {
 				remove = false
 				break
 			}
@@ -540,12 +555,7 @@ func (downstreams *Downstreams) Write(db *Database) error {
 	}
 
 	for _, downstream := range downstreams.List {
-		switch downstream.Systems {
-		case "*":
-			systems = `"*"`
-		default:
-			systems = downstream.Systems
-		}
+		systems = scopeColumnValue(downstream.Systems)
 
 		if err = db.QueryRow("select count(*) from `rdioScannerDownstreams` where `_id` = ?", downstream.Id).Scan(&count); err != nil {
 			break
@@ -554,7 +564,7 @@ func (downstreams *Downstreams) Write(db *Database) error {
 		if count == 0 {
 			idVal, hasId := downstream.Id.(uint)
 			if db.Config.DbType == DbTypePostgres && (!hasId || idVal == 0) {
-				_, err = db.Exec("insert into `rdioScannerDownstreams` (`apiKey`, `disabled`, `order`, `systems`, `url`) values (?, ?, ?, ?, ?)", downstream.Apikey, downstream.Disabled, downstream.Order, systems, downstream.Url)
+				err = db.ExecInsert("rdioScannerDownstreams", "_id", "insert into `rdioScannerDownstreams` (`apiKey`, `disabled`, `order`, `systems`, `url`) values (?, ?, ?, ?, ?)", downstream.Apikey, downstream.Disabled, downstream.Order, systems, downstream.Url)
 			} else {
 				_, err = db.Exec("insert into `rdioScannerDownstreams` (`_id`, `apiKey`, `disabled`, `order`, `systems`, `url`) values (?, ?, ?, ?, ?, ?)", downstream.Id, downstream.Apikey, downstream.Disabled, downstream.Order, systems, downstream.Url)
 			}

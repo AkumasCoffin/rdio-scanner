@@ -23,6 +23,7 @@ import { Router } from '@angular/router';
 import { interval, Subscription, timer } from 'rxjs';
 import { takeWhile } from 'rxjs/operators';
 import { AppUpdateService } from '../../shared/update/update.service';
+import { mergeNewestFirst, queuePosition } from './call-queue-order';
 import { RdioScannerPluginHostService } from './plugins/plugin-host.service';
 import {
     RdioScannerAvoidOptions,
@@ -39,6 +40,7 @@ import {
     RdioScannerPlaybackList,
     RdioScannerPreset,
     RdioScannerPresetExport,
+    RdioScannerSearchCursor,
     RdioScannerSearchOptions,
 } from './rdio-scanner';
 
@@ -58,6 +60,8 @@ const RDIO_CORE_CONFIG_KEYS = new Set([
     'alerts',
     'branding',
     'dimmerDelay',
+    'dualLed',
+    'wigWagLed',
     'email',
     'groups',
     'keypadBeeps',
@@ -91,6 +95,7 @@ enum WebsocketCommand {
     LivefeedMap = 'LFM',
     Max = 'MAX',
     Overlay = 'OVL',
+    Patch = 'PAT',
     Pin = 'PIN',
     Transcript = 'TRX',
     Version = 'VER',
@@ -282,6 +287,9 @@ export class RdioScannerService implements OnDestroy {
     private call: RdioScannerCall | undefined;
     private callPrevious: RdioScannerCall | undefined;
     private callQueue: RdioScannerCall[] = [];
+    // Calls put at the head of the queue because the listener asked for them.
+    // Nothing is placed ahead of these, whatever its time.
+    private callQueuePinned = new WeakSet<RdioScannerCall>();
 
     // Cache of decoded call durations (id -> seconds), used to compute the
     // combined "queue delay" shown on the LCD. Filled lazily by decoding each
@@ -347,9 +355,41 @@ export class RdioScannerService implements OnDestroy {
     }
     private livefeedPaused = false;
 
+    // Callers waiting on a download to land, keyed by call id. Entries are
+    // removed on arrival or on the timeout in downloadMultiple, never left.
+    private pendingDownloads = new Map<number, (call: RdioScannerCall | undefined) => void>();
+
     private playbackList: RdioScannerPlaybackList | undefined;
     private playbackPending: number | undefined;
     private playbackRefreshing = false;
+
+    // Cursor paging state. The LCL response carries no echo of which request
+    // produced it, so what a chunk means — replace the loaded list, extend it,
+    // or add newly arrived calls to the front of it — has to be remembered at
+    // send time.
+    //
+    // A queue rather than one flag because the three kinds can overlap: the
+    // live poll fires on a timer, and the user can page or search while one is
+    // in flight. Responses come back on a single connection in the order they
+    // were asked for, so first-in-first-out pairs them up. A dropped response
+    // would shift that pairing by one, so a fresh search — which replaces the
+    // list outright, and is what anyone does when a list looks wrong — empties
+    // the queue rather than adding to it.
+    private searchModes: ('replace' | 'append' | 'prepend')[] = [];
+    // Last filter set, cursor stripped. Both load-more and playback need the
+    // filters again; neither wants the page marker that produced the chunk
+    // currently on screen.
+    private searchOptions: RdioScannerSearchOptions | undefined;
+    // Set when a cursor request comes back empty — the only end-of-results
+    // signal there is now that the server no longer counts the match set.
+    private searchExhausted = false;
+
+    /**
+     * The server-supplied continuation point of a bounded scan, when the last
+     * chunk carried one. Preferred over deriving a cursor from the last row —
+     * see searchCursor(). Cleared whenever a chunk arrives without one.
+     */
+    private searchNextCursor: RdioScannerSearchCursor | undefined;
 
     private skipDelay: Subscription | undefined;
 
@@ -1068,14 +1108,12 @@ export class RdioScannerService implements OnDestroy {
     }
 
     isPatched(call: RdioScannerCall): boolean {
-        // A call is "patched" whenever the recorder reported one or more
-        // patched-talkgroup IDs alongside it — that's information the LCD
-        // should always surface so the user can see at a glance that this
-        // traffic is bridged across talkgroups. The previous definition
-        // only fired when the user had explicitly avoided the source TG
-        // AND the patch routed it back in — useful only in that narrow
-        // case, and invisible for users who haven't avoided anything.
-        return Array.isArray(call.patches) && call.patches.length > 0;
+        // A call is "patched" when its patch list names a talkgroup other than
+        // the call's own. Recorders sometimes announce a patch whose list is
+        // exactly the call's own talkgroup — an announcement, not a patch —
+        // and lighting PATCH for those was noise. The server strips them at
+        // ingest now; this guards the calls stored before it did.
+        return Array.isArray(call.patches) && call.patches.some((id) => id !== call.talkgroup);
     }
 
     livefeed(): void {
@@ -1098,17 +1136,49 @@ export class RdioScannerService implements OnDestroy {
         this.getCall(id, WebsocketCallFlag.Download);
     }
 
-    async downloadMultiple(ids: number[]): Promise<void> {
+    /**
+     * Downloads each call and reports back what was actually saved.
+     *
+     * The returned calls are what makes a companion transcript file possible:
+     * the saved filename is decided by the server and only arrives with the
+     * audio, so a caller that wants to write "this file holds this transcript"
+     * cannot know the left-hand side until the download has happened.
+     */
+    async downloadMultiple(ids: number[]): Promise<RdioScannerCall[]> {
         if (!ids || ids.length === 0) {
-            return;
+            return [];
         }
 
-        // Download calls sequentially with a small delay to avoid overwhelming the server
+        const downloaded: RdioScannerCall[] = [];
+
+        // Sequential with a gap between: the browser drops downloads fired too
+        // close together, and the server is answering every other listener at
+        // the same time.
         for (const id of ids) {
+            const arrival = new Promise<RdioScannerCall | undefined>((resolve) => {
+                this.pendingDownloads.set(id, resolve);
+
+                // A call that never comes back must not strand the whole
+                // download — it is left out of the manifest and the rest carry
+                // on.
+                setTimeout(() => {
+                    if (this.pendingDownloads.delete(id)) {
+                        resolve(undefined);
+                    }
+                }, 15000);
+            });
+
             this.getCall(id, WebsocketCallFlag.Download);
-            // Small delay between downloads to ensure browser handles each download
+
+            const call = await arrival;
+            if (call) {
+                downloaded.push(call);
+            }
+
             await new Promise(resolve => setTimeout(resolve, 300));
         }
+
+        return downloaded;
     }
 
     loadAndPlay(id: number): void {
@@ -2101,6 +2171,63 @@ export class RdioScannerService implements OnDestroy {
         return touched;
     }
 
+    /**
+     * applyPatchUpdate corrects a call the server has already sent us.
+     *
+     * A patched transmission arrives at the server once per talkgroup, and the
+     * first copy is passed straight on — at which point the others are still
+     * in flight, so the call names only the talkgroup it came in on and reads
+     * as unpatched. When its siblings land, the server says so, and this puts
+     * the answer on whatever is holding that call: the pre-queue, the call
+     * playing right now, the rest of the queue, and the search results if they
+     * happen to be open on it.
+     *
+     * The talkgroup travels with it because a patched call can move: it files
+     * under the highest-ranked talkgroup that actually received a copy, which
+     * is not known until the copies are in either.
+     */
+    private applyPatchUpdate(id: number, patches: unknown, talkgroup: unknown): void {
+        const list = Array.isArray(patches) ? patches as number[] : [];
+        const home = typeof talkgroup === 'number' && talkgroup > 0 ? talkgroup : undefined;
+
+        const apply = (call: RdioScannerCall | undefined): boolean => {
+            if (!call || call.id !== id) {
+                return false;
+            }
+
+            call.patches = list;
+
+            // A promoted call is filed elsewhere, so its resolved labels have
+            // to move with it — leaving them alone would show the new
+            // talkgroup's traffic under the old one's name.
+            if (home !== undefined && call.talkgroup !== home) {
+                call.talkgroup = home;
+                this.transformCall(call);
+            }
+
+            return true;
+        };
+
+        for (const entry of this.pendingTranscriptCalls) {
+            apply(entry.call);
+        }
+
+        for (const queued of this.callQueue) {
+            apply(queued);
+        }
+
+        for (const result of this.playbackList?.results || []) {
+            apply(result);
+        }
+
+        // Re-emit only for the call on screen: the others are read when they
+        // get there, and an emit per correction would redraw the live feed for
+        // a call nobody is looking at yet.
+        if (apply(this.call)) {
+            this.event.emit({ call: this.call });
+        }
+    }
+
     // enqueuePending is the normal queue path that a held call takes once
     // its transcript has arrived (or its timeout elapsed).
     private enqueuePending(call: RdioScannerCall, priority: boolean): void {
@@ -2116,11 +2243,7 @@ export class RdioScannerService implements OnDestroy {
                 { id: call.id, system: call.system, talkgroup: call.talkgroup });
             return;
         }
-        if (priority) {
-            this.callQueue.unshift(call);
-        } else {
-            this.callQueue.push(call);
-        }
+        this.placeInQueue(call, priority);
         this.ensureCallDuration(call);
         this.maybeAutoJumpAhead();
         if (this.audioSource || this.call || this.livefeedPaused || this.skipDelay) {
@@ -2131,6 +2254,21 @@ export class RdioScannerService implements OnDestroy {
         } else {
             this.play();
         }
+    }
+
+    // placeInQueue puts a call among the ones waiting to play: at the head if
+    // the listener asked for it, otherwise by its own time. See
+    // call-queue-order.ts for why arrival order is not good enough.
+    private placeInQueue(call: RdioScannerCall, priority: boolean): void {
+        if (priority) {
+            this.callQueuePinned.add(call);
+            this.callQueue.unshift(call);
+            return;
+        }
+
+        const index = queuePosition(this.callQueue, call, (waiting) => this.callQueuePinned.has(waiting));
+
+        this.callQueue.splice(index, 0, call);
     }
 
     // flushPendingTranscripts dumps all held calls into the queue in their
@@ -2162,12 +2300,7 @@ export class RdioScannerService implements OnDestroy {
             return;
         }
 
-        if (options?.priority) {
-            this.callQueue.unshift(call);
-
-        } else {
-            this.callQueue.push(call);
-        }
+        this.placeInQueue(call, !!options?.priority);
 
         this.ensureCallDuration(call);
         this.maybeAutoJumpAhead();
@@ -2207,7 +2340,78 @@ export class RdioScannerService implements OnDestroy {
 
     searchCalls(options: RdioScannerSearchOptions): void {
         this.trackUmamiEvent('call-search');
+
+        // A cursor request continues the loaded list; anything else starts a
+        // new one. Recorded before the send because the response has no way to
+        // tell us apart.
+        if (options.after) {
+            this.searchModes.push('append');
+        } else {
+            this.searchModes = ['replace'];
+            this.searchExhausted = false;
+            this.searchNextCursor = undefined;
+        }
+
+        const { after: _cursor, ...base } = options;
+        this.searchOptions = base;
+
         this.sendtoWebsocket(WebsocketCommand.ListCall, options);
+    }
+
+    /**
+     * Asks for the newest calls matching a search that is already on screen,
+     * so a list left open keeps up with what is being received.
+     *
+     * The same request the search itself makes, which is the point: the rows
+     * that appear live are the rows the search would return, rather than a
+     * second idea of what matches maintained on the client. Only the ids not
+     * already loaded are kept, and they go to the front.
+     *
+     * Skipped while any other request is in flight. The list it would add to
+     * is about to be replaced or extended by that one, and a poll is never
+     * worth queueing — the next tick asks again a few seconds later.
+     */
+    searchCallsLive(options: RdioScannerSearchOptions): void {
+        if (this.searchModes.length || !this.playbackList) {
+            return;
+        }
+
+        this.searchModes.push('prepend');
+
+        // Deliberately does not touch searchOptions: load-more and playback
+        // derive their next request from it, and this one carries a limit of
+        // its own that they must not inherit.
+        this.sendtoWebsocket(WebsocketCommand.ListCall, options);
+    }
+
+    /**
+     * The keyset position at the far end of what is loaded, in the direction
+     * the current sort pages. Undefined when nothing is loaded, which is how a
+     * caller knows to ask for a first page instead.
+     */
+    searchCursor(): RdioScannerSearchCursor | undefined {
+        // The server's boundary wins. A bounded scan can stop mid-walk with a
+        // short page; the place to continue from is then where the *scan*
+        // ended, not the last row it happened to return — resuming from the
+        // row would re-examine the same stretch on every request, forever.
+        if (this.searchNextCursor) {
+            return this.searchNextCursor;
+        }
+
+        const results = this.playbackList?.results;
+
+        if (!results?.length) {
+            return undefined;
+        }
+
+        const last = results[results.length - 1];
+        const dateTime = last.dateTime instanceof Date ? last.dateTime : new Date(last.dateTime);
+
+        return { dateTime: dateTime.toISOString(), id: last.id };
+    }
+
+    searchIsExhausted(): boolean {
+        return this.searchExhausted;
     }
 
     fetchTranscript(id: number): Promise<string> {
@@ -2576,15 +2780,17 @@ export class RdioScannerService implements OnDestroy {
         let queueCount = 0;
 
         if (id && this.playbackList) {
-            const index = this.playbackList.results.findIndex((call) => call.id === id);
+            const results = this.playbackList.results;
+            const index = results.findIndex((call) => call.id === id);
 
             if (index !== -1) {
-                if (this.playbackList.options.sort === -1) {
-                    queueCount = this.playbackList.options.offset + index;
-
-                } else {
-                    queueCount = this.playbackList.count - this.playbackList.options.offset - index - 1;
-                }
+                // There is no total any more, so "Queue: N" means what is still
+                // ahead in the loaded list, counted in the direction playback
+                // walks it: descending sorts play upward toward index 0,
+                // ascending sorts play downward toward the end.
+                queueCount = this.playbackList.options.sort === -1
+                    ? index
+                    : results.length - index - 1;
             }
         }
 
@@ -2694,6 +2900,14 @@ export class RdioScannerService implements OnDestroy {
                         if (flag === WebsocketCallFlag.Download) {
                             this.download(message[1]);
 
+                            // Tell downloadMultiple what was saved, so it can
+                            // report the filename alongside the transcript.
+                            const waiting = this.pendingDownloads.get(call.id);
+                            if (waiting) {
+                                this.pendingDownloads.delete(call.id);
+                                waiting(this.transformCall(call));
+                            }
+
                         } else if (flag === WebsocketCallFlag.Play && call.id === this.playbackPending) {
                             this.playbackPending = undefined;
 
@@ -2713,21 +2927,31 @@ export class RdioScannerService implements OnDestroy {
                         alerts: config.alerts !== null && typeof config.alerts === 'object' ? config.alerts : undefined,
                         branding: typeof config.branding === 'string' ? config.branding : '',
                         dimmerDelay: typeof config.dimmerDelay === 'number' ? config.dimmerDelay : 5000,
+                        dualLed: typeof config.dualLed === 'boolean' ? config.dualLed : false,
+                        wigWagLed: typeof config.wigWagLed === 'boolean' ? config.wigWagLed : false,
                         email: typeof config.email === 'string' ? config.email : '',
-                        groups: typeof config.groups !== null && typeof config.groups === 'object' ? config.groups : {},
+                        groups: config.groups !== null && typeof config.groups === 'object' ? config.groups : {},
                         keypadBeeps: config.keypadBeeps !== null && typeof config.keypadBeeps === 'object' ? config.keypadBeeps : {},
                         playbackGoesLive: typeof config.playbackGoesLive === 'boolean' ? config.playbackGoesLive : false,
                         showListenersCount: typeof config.showListenersCount === 'boolean' ? config.showListenersCount : false,
                         sortByGroups: typeof config.sortByGroups === 'boolean' ? config.sortByGroups : false,
                         sortByTags: typeof config.sortByTags === 'boolean' ? config.sortByTags : false,
                         systems: Array.isArray(config.systems) ? config.systems.slice() : [],
-                        tags: typeof config.tags !== null && typeof config.tags === 'object' ? config.tags : {},
+                        tags: config.tags !== null && typeof config.tags === 'object' ? config.tags : {},
                         tagsToggle: typeof config.tagsToggle === 'boolean' ? config.tagsToggle : false,
                         time12hFormat: typeof config.time12hFormat === 'boolean' ? config.time12hFormat : false,
                         transcriptionEnabled: typeof config.transcriptionEnabled === 'boolean' ? config.transcriptionEnabled : false,
                         umamiUrl: typeof config.umamiUrl === 'string' ? config.umamiUrl : undefined,
                         umamiWebsiteId: typeof config.umamiWebsiteId === 'string' ? config.umamiWebsiteId : undefined,
                         showRetranscribeButton: typeof config.showRetranscribeButton === 'boolean' ? config.showRetranscribeButton : false,
+                        // Presence filters a plugin registered, each carrying
+                        // the word that plugin chose. Validated by shape rather
+                        // than by name — the whole point is that nothing here
+                        // knows what any of them are about.
+                        searchFilters: Array.isArray(config.searchFilters)
+                            ? config.searchFilters.filter((entry: any) =>
+                                entry && typeof entry.field === 'string' && typeof entry.label === 'string')
+                            : [],
                     };
 
                     // Server-driven wait-for-transcript (admin option).
@@ -2794,13 +3018,164 @@ export class RdioScannerService implements OnDestroy {
 
                     break;
 
-                case WebsocketCommand.ListCall:
-                    this.playbackList = message[1];
+                case WebsocketCommand.Patch: {
+                    const update = message[1];
 
-                    if (this.playbackList) {
-                        this.playbackList.results = this.playbackList.results.map((call) => this.transformCall(call));
+                    if (update && typeof update.id === 'number') {
+                        this.applyPatchUpdate(update.id, update.patches, update.talkgroup);
+                    }
 
-                        this.event.emit({ playbackList: this.playbackList });
+                    break;
+                }
+
+                case WebsocketCommand.ListCall: {
+                    const chunk: RdioScannerPlaybackList | undefined = message[1];
+
+                    if (chunk) {
+                        chunk.results = (chunk.results || []).map((call) => this.transformCall(call));
+
+                        // Pairs this response with the request that asked for
+                        // it. An empty queue means the pairing was lost — a
+                        // dropped response, a reconnect — and a chunk of
+                        // unknown provenance is safest read as a fresh list,
+                        // which is what the request that follows will produce
+                        // anyway.
+                        const mode = this.searchModes.shift() ?? 'replace';
+
+                        if (mode === 'prepend' && this.playbackList) {
+                            // Newly arrived calls join the front of what is
+                            // loaded. Nothing else moves: not the cursor, not
+                            // the end-of-results flag, not the filters — this
+                            // is the same search, answered again a few seconds
+                            // later, and everything below is still where the
+                            // reader left it.
+                            const loaded = new Set(this.playbackList.results.map((call) => call.id));
+                            const arrived = chunk.results.filter((call) => !loaded.has(call.id));
+
+                            if (!arrived.length) {
+                                break;
+                            }
+
+                            // An overlap with what is loaded proves the two
+                            // meet. Without one, more calls arrived than a
+                            // poll asks for and the rows between them were
+                            // never fetched — so joining these on would leave
+                            // a hole in the middle of the list and no way to
+                            // tell. The newest calls are what the reader is
+                            // here for, so they become the list, exactly as a
+                            // fresh search would leave it.
+                            if (arrived.length < chunk.results.length) {
+                                this.playbackList = {
+                                    ...this.playbackList,
+                                    // By time, not on top: a call received
+                                    // late can be older than rows loaded
+                                    // already. See mergeNewestFirst.
+                                    results: mergeNewestFirst(arrived, this.playbackList.results),
+                                };
+
+                            } else {
+                                this.playbackList = {
+                                    ...this.playbackList,
+                                    results: chunk.results,
+                                };
+
+                                this.searchExhausted = false;
+                            }
+
+                            this.event.emit({
+                                playbackList: this.playbackList,
+                                searchExhausted: this.searchExhausted,
+                            });
+
+                            break;
+                        }
+
+                        if (mode === 'append' && this.playbackList) {
+                            // A cursor page extends what is already loaded. Ids
+                            // already present are dropped rather than appended
+                            // because a retried cursor — reconnect, a second
+                            // click on load-more, playback asking while the
+                            // first request is still in flight — would
+                            // otherwise show the same call twice.
+                            const seen = new Set(this.playbackList.results.map((call) => call.id));
+                            const added = chunk.results.filter((call) => !seen.has(call.id));
+
+                            this.playbackList = {
+                                ...this.playbackList,
+                                // Keep the base filters, not the echoed request:
+                                // playback and load-more both re-derive their
+                                // own cursor and must not inherit a stale one.
+                                options: this.searchOptions || this.playbackList.options,
+                                results: this.playbackList.results.concat(added),
+                                // From the fresh chunk, never inherited: the
+                                // spread above would otherwise carry the first
+                                // page's "more" forever, and the footer would
+                                // keep claiming a partial scan after the walk
+                                // ended.
+                                more: chunk.more,
+                                nextAfter: chunk.nextAfter,
+                            };
+
+                            if (added.length) {
+                                // Real progress, so the one-shot refresh that
+                                // playback uses to detect the end is armed again.
+                                this.playbackRefreshing = false;
+                            }
+
+                            // End of the result set. A chunk shorter than the
+                            // limit cannot be followed by another, which saves
+                            // a round-trip that could only come back empty.
+                            //
+                            // A full chunk that added nothing counts as the end
+                            // too: the cursor did not advance, so asking again
+                            // returns the same rows forever. Auto-loading turns
+                            // that into an endless request loop, which is worth
+                            // one wrongly-early "End of results" to avoid.
+                            // Unless the server says otherwise. A bounded
+                            // scan legitimately returns short — even empty —
+                            // pages with more data past its budget, and marks
+                            // them. Its boundary cursor always advances, so
+                            // the stuck-cursor guard does not apply to it.
+                            this.searchNextCursor = chunk.more ? chunk.nextAfter : undefined;
+
+                            if (chunk.more) {
+                                this.searchExhausted = false;
+                            } else {
+                                const limit = Number(this.searchOptions?.limit ?? 0);
+                                this.searchExhausted = chunk.results.length === 0
+                                    || added.length === 0
+                                    || (limit > 0 && chunk.results.length < limit);
+                            }
+
+                        } else {
+                            const previous = new Set((this.playbackList?.results || []).map((call) => call.id));
+
+                            this.playbackList = {
+                                ...chunk,
+                                options: this.searchOptions || chunk.options,
+                            };
+
+                            if (chunk.results.some((call) => !previous.has(call.id))) {
+                                // Same reason as the append branch: a refresh
+                                // that actually found something is progress,
+                                // not the end of playback.
+                                this.playbackRefreshing = false;
+                            }
+
+                            // A first page shorter than the limit already ends
+                            // the walk, which saves one round-trip that could
+                            // only ever come back empty.
+                            this.searchNextCursor = chunk.more ? chunk.nextAfter : undefined;
+
+                            if (chunk.more) {
+                                this.searchExhausted = false;
+                            } else {
+                                const limit = Number(this.searchOptions?.limit ?? chunk.options?.limit ?? 0);
+                                this.searchExhausted = limit > 0 && chunk.results.length < limit;
+                            }
+                        }
+
+                        this.event.emit({ playbackList: this.playbackList, searchExhausted: this.searchExhausted });
 
                         if (this.livefeedMode === RdioScannerLivefeedMode.Playback) {
                             this.playbackNextCall();
@@ -2808,6 +3183,7 @@ export class RdioScannerService implements OnDestroy {
                     }
 
                     break;
+                }
 
                 case WebsocketCommand.ListenersCount:
                     this.event.emit({ listeners: message[1] });
@@ -2916,61 +3292,76 @@ export class RdioScannerService implements OnDestroy {
             return;
         }
 
-        const index = this.playbackList.results.findIndex((call) => call.id === this.callPrevious?.id);
+        const results = this.playbackList.results;
 
-        if (this.playbackList.options.sort === -1) {
-            if (index === -1) {
-                this.loadAndPlay(this.playbackList.results[this.playbackList.results.length - 1].id);
+        if (!results.length) {
+            this.endPlayback();
 
-            } else if (index === 0) {
-                if (this.playbackList.options.offset < this.playbackList.options.limit) {
-                    if (this.playbackRefreshing) {
-                        this.stopPlaybackMode();
+            return;
+        }
 
-                        if (this.config.playbackGoesLive) {
-                            this.startLivefeed();
-                        }
+        // Playback always runs forward in time, whichever way the list is
+        // sorted. A descending list is newest-first, so time runs from the end
+        // of the array toward index 0; an ascending list runs the other way.
+        const descending = this.playbackList.options.sort === -1;
+        const step = descending ? -1 : 1;
 
-                    } else {
-                        this.playbackRefreshing = true;
-                        this.searchCalls(this.playbackList.options);
-                    }
+        const index = results.findIndex((call) => call.id === this.callPrevious?.id);
 
-                } else {
-                    this.searchCalls(Object.assign({}, this.playbackList.options, {
-                        offset: this.playbackList.options.offset - this.playbackList.options.limit,
-                    }));
-                }
+        // Nothing played yet — start at the oldest call loaded.
+        if (index === -1) {
+            this.loadAndPlay(results[descending ? results.length - 1 : 0].id);
 
-            } else {
-                this.loadAndPlay(this.playbackList.results[index - 1].id);
+            return;
+        }
+
+        const next = index + step;
+
+        if (next >= 0 && next < results.length) {
+            this.loadAndPlay(results[next].id);
+
+            return;
+        }
+
+        // Off the far end of everything loaded.
+        //
+        // An ascending list ends where the cursor pages, so asking for the next
+        // chunk is all it takes; the LCL handler calls back in here once the
+        // chunk lands. A descending list ends at index 0 — its *newest* end —
+        // which the cursor cannot reach, so re-running the same search is the
+        // only way to pick up calls recorded since it last ran.
+        if (this.searchOptions) {
+            const more = descending
+                ? { ...this.searchOptions }
+                : { ...this.searchOptions, after: this.searchCursor() };
+
+            if (!descending && !this.searchExhausted) {
+                this.searchCalls(more);
+
+                return;
             }
 
-        } else {
-            if (index === -1) {
-                this.loadAndPlay(this.playbackList.results[0].id);
+            // Nothing further to page to. One refresh pass, then stop — an
+            // empty (or unchanged) answer to that pass is what "the end" means
+            // now that there is no total to compare against. The flag clears
+            // again the moment a chunk brings rows we didn't have, so a long
+            // playback keeps catching up with an active feed.
+            if (!this.playbackRefreshing) {
+                this.playbackRefreshing = true;
+                this.searchCalls(more);
 
-            } else if (index === this.playbackList.results.length - 1) {
-                if (this.playbackList.options.offset < (this.playbackList.count - this.playbackList.options.limit)) {
-                    this.searchCalls(Object.assign({}, this.playbackList.options, {
-                        offset: this.playbackList.options.offset + this.playbackList.options.limit,
-                    }));
-
-                } else if (this.playbackRefreshing) {
-                    this.stopPlaybackMode();
-
-                    if (this.config.playbackGoesLive) {
-                        this.startLivefeed();
-                    }
-
-                } else {
-                    this.playbackRefreshing = true;
-                    this.searchCalls(this.playbackList.options);
-                }
-
-            } else {
-                this.loadAndPlay(this.playbackList.results[index + 1].id);
+                return;
             }
+        }
+
+        this.endPlayback();
+    }
+
+    private endPlayback(): void {
+        this.stopPlaybackMode();
+
+        if (this.config.playbackGoesLive) {
+            this.startLivefeed();
         }
     }
 

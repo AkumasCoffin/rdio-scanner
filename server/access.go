@@ -70,9 +70,8 @@ func (access *Access) FromMap(m map[string]any) *Access {
 
 	switch v := m["systems"].(type) {
 	case []any:
-		if b, err := json.Marshal(v); err == nil {
-			access.Systems = string(b)
-		}
+		// Kept as a list: see Apikey.FromMap.
+		access.Systems = v
 	case string:
 		access.Systems = v
 	}
@@ -214,7 +213,8 @@ func (accesses *Accesses) Read(db *Database) error {
 	accesses.mutex.Lock()
 	defer accesses.mutex.Unlock()
 
-	accesses.List = []*Access{}
+	// Built aside and swapped in on success: see Groups.Read.
+	list := []*Access{}
 
 	formatError := func(err error) error {
 		return fmt.Errorf("accesses.read: %v", err)
@@ -259,7 +259,11 @@ func (accesses *Accesses) Read(db *Database) error {
 			access.Systems = []any{}
 		}
 
-		accesses.List = append(accesses.List, access)
+		list = append(list, access)
+	}
+
+	if err == nil {
+		err = rows.Err()
 	}
 
 	rows.Close()
@@ -267,6 +271,8 @@ func (accesses *Accesses) Read(db *Database) error {
 	if err != nil {
 		return formatError(err)
 	}
+
+	accesses.List = list
 
 	return nil
 }
@@ -314,7 +320,13 @@ func (accesses *Accesses) Write(db *Database) error {
 		}
 		remove := true
 		for _, access := range accesses.List {
-			if access.Id == nil || access.Id == id {
+			// Only a row this list still names is kept. The test used to
+			// begin `access.Id == nil ||`, so a single new entry — which has no id
+			// yet — made every existing row match, and nothing was deleted:
+			// remove one entry and add another in the same save, and the
+			// removed one came back. For an access code or an API key that
+			// is a revoked credential that goes on working.
+			if access.Id == id {
 				remove = false
 				break
 			}
@@ -343,12 +355,7 @@ func (accesses *Accesses) Write(db *Database) error {
 	}
 
 	for _, access := range accesses.List {
-		switch access.Systems {
-		case "*":
-			systems = `"*"`
-		default:
-			systems = access.Systems
-		}
+		systems = scopeColumnValue(access.Systems)
 
 		if err = db.QueryRow("select count(*) from `rdioScannerAccesses` where `_id` = ?", access.Id).Scan(&count); err != nil {
 			break
@@ -357,7 +364,7 @@ func (accesses *Accesses) Write(db *Database) error {
 		if count == 0 {
 			idVal, hasId := access.Id.(uint)
 			if db.Config.DbType == DbTypePostgres && (!hasId || idVal == 0) {
-				_, err = db.Exec("insert into `rdioScannerAccesses` (`code`, `expiration`, `ident`, `limit`, `order`, `systems`) values (?, ?, ?, ?, ?, ?)", access.Code, access.Expiration, access.Ident, access.Limit, access.Order, systems)
+				err = db.ExecInsert("rdioScannerAccesses", "_id", "insert into `rdioScannerAccesses` (`code`, `expiration`, `ident`, `limit`, `order`, `systems`) values (?, ?, ?, ?, ?, ?)", access.Code, access.Expiration, access.Ident, access.Limit, access.Order, systems)
 			} else {
 				_, err = db.Exec("insert into `rdioScannerAccesses` (`_id`, `code`, `expiration`, `ident`, `limit`, `order`, `systems`) values (?, ?, ?, ?, ?, ?, ?)", access.Id, access.Code, access.Expiration, access.Ident, access.Limit, access.Order, systems)
 			}

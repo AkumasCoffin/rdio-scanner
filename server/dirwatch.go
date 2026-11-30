@@ -605,16 +605,29 @@ func (dirwatch *Dirwatch) Start(controller *Controller) error {
 		return nil
 	}
 
+	// The watcher field is shared with the loop below and with Stop, so it is
+	// only read or written under the mutex — and the loop works from its own
+	// copy. Without that, a save that stops the watches and starts them again
+	// could have the old loop, on its way out, mistake the new watcher for
+	// its own.
+	dirwatch.mutex.Lock()
+
 	if dirwatch.watcher != nil {
+		dirwatch.mutex.Unlock()
 		return errors.New("dirwatch.start: already started")
+	}
+
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		dirwatch.mutex.Unlock()
+		return err
 	}
 
 	dirwatch.controller = controller
 	dirwatch.dirs = map[string]bool{}
+	dirwatch.watcher = watcher
 
-	if dirwatch.watcher, err = fsnotify.NewWatcher(); err != nil {
-		return err
-	}
+	dirwatch.mutex.Unlock()
 
 	switch v := dirwatch.Delay.(type) {
 	case uint:
@@ -648,25 +661,36 @@ func (dirwatch *Dirwatch) Start(controller *Controller) error {
 			}
 
 			dirwatch.mutex.Lock()
-			defer dirwatch.mutex.Unlock()
 
 			for e, t := range dirwatch.timers {
 				t.Stop()
 				delete(dirwatch.timers, e)
 			}
 
-			if dirwatch.watcher != nil {
-				dirwatch.Start(controller)
+			// Still this loop's own watcher means nobody stopped it — the
+			// loop ended by itself, on a panic. Stop clears the field and a
+			// later Start replaces it, and in either case there is nothing
+			// here to restart. Start refuses a watch that looks started, so
+			// the old watcher is put down first.
+			restart := dirwatch.watcher == watcher
+			if restart {
+				dirwatch.watcher = nil
+			}
+
+			dirwatch.mutex.Unlock()
+
+			if restart {
+				watcher.Close()
+
+				if err := dirwatch.Start(controller); err != nil {
+					controller.Logs.LogEvent(LogLevelError, fmt.Sprintf("dirwatch: could not restart the watch on %s: %v", dirwatch.Directory, err))
+				}
 			}
 		}()
 
 		for {
-			if dirwatch.watcher == nil {
-				return
-			}
-
 			select {
-			case event, ok := <-dirwatch.watcher.Events:
+			case event, ok := <-watcher.Events:
 				if !ok {
 					return
 				}
@@ -689,7 +713,7 @@ func (dirwatch *Dirwatch) Start(controller *Controller) error {
 
 				case fsnotify.Remove:
 					if dirwatch.dirs[event.Name] {
-						if err := dirwatch.watcher.Remove(event.Name); err == nil {
+						if err := watcher.Remove(event.Name); err == nil {
 							delete(dirwatch.dirs, event.Name)
 						} else {
 							logError(err)
@@ -705,12 +729,20 @@ func (dirwatch *Dirwatch) Start(controller *Controller) error {
 					dirwatch.mutex.Unlock()
 				}
 
-			case err, ok := <-dirwatch.watcher.Errors:
-				if ok {
-					logError(err)
+			case err, ok := <-watcher.Errors:
+				// A closed channel means the watcher was stopped. An error
+				// on it does not: the usual one is an overflow — more
+				// changes at once than the kernel's buffer holds — after
+				// which the watcher carries on. Returning here ended the
+				// watch for good on the first such burst, with one log line
+				// and every file still waiting on its debounce timer
+				// abandoned; the restart below could not help, because it
+				// found the watcher still set and refused to start again.
+				if !ok {
+					return
 				}
 
-				return
+				logError(err)
 			}
 		}
 	}()
@@ -730,7 +762,7 @@ func (dirwatch *Dirwatch) Start(controller *Controller) error {
 
 			if dirwatch.isDir(fp) {
 				dirwatch.dirs[fp] = true
-				dirwatch.watcher.Add(fp)
+				watcher.Add(fp)
 
 			} else if dirwatch.DeleteAfter {
 				dirwatch.Ingest(fp)
@@ -746,9 +778,12 @@ func (dirwatch *Dirwatch) Start(controller *Controller) error {
 }
 
 func (dirwatch *Dirwatch) Stop() {
-	if dirwatch.watcher != nil {
-		w := dirwatch.watcher
-		dirwatch.watcher = nil
+	dirwatch.mutex.Lock()
+	w := dirwatch.watcher
+	dirwatch.watcher = nil
+	dirwatch.mutex.Unlock()
+
+	if w != nil {
 		w.Close()
 	}
 }
@@ -804,7 +839,8 @@ func (dirwatches *Dirwatches) Read(db *Database) error {
 
 	dirwatches.Stop()
 
-	dirwatches.List = []*Dirwatch{}
+	// Built aside and swapped in on success: see Groups.Read.
+	list := []*Dirwatch{}
 
 	formatError := func(err error) error {
 		return fmt.Errorf("dirwatches.read: %v", err)
@@ -857,7 +893,11 @@ func (dirwatches *Dirwatches) Read(db *Database) error {
 			dirwatch.Kind = kind.String
 		}
 
-		dirwatches.List = append(dirwatches.List, dirwatch)
+		list = append(list, dirwatch)
+	}
+
+	if err == nil {
+		err = rows.Err()
 	}
 
 	rows.Close()
@@ -865,6 +905,8 @@ func (dirwatches *Dirwatches) Read(db *Database) error {
 	if err != nil {
 		return formatError(err)
 	}
+
+	dirwatches.List = list
 
 	return nil
 }
@@ -877,11 +919,18 @@ func (dirwatches *Dirwatches) Start(controller *Controller) {
 	}
 }
 
+// Stop stops every watch and keeps the list.
+//
+// It used to empty the list as well. A config save stops the watches first
+// and starts them again at the end, refilling the list in between only if the
+// save carried a dirWatch section — and the admin form sends only the
+// sections that changed. So saving anything else, a single option, left
+// nothing to start: every directory watch stopped until the server was
+// restarted, and the Dirwatch tab showed none configured.
 func (dirwatches *Dirwatches) Stop() {
 	for i := range dirwatches.List {
 		dirwatches.List[i].Stop()
 	}
-	dirwatches.List = []*Dirwatch{}
 }
 
 func (dirwatches *Dirwatches) Write(db *Database) error {
@@ -910,7 +959,8 @@ func (dirwatches *Dirwatches) Write(db *Database) error {
 		}
 		remove := true
 		for _, dirwatch := range dirwatches.List {
-			if dirwatch.Id == nil || dirwatch.Id == rowId {
+			// See Accesses.Write: a new entry must not keep every old row.
+			if dirwatch.Id == rowId {
 				remove = false
 				break
 			}
@@ -931,7 +981,7 @@ func (dirwatches *Dirwatches) Write(db *Database) error {
 			s := string(b)
 			s = strings.ReplaceAll(s, "[", "(")
 			s = strings.ReplaceAll(s, "]", ")")
-			q := fmt.Sprintf("delete from `rdioScannerDirwatches` where `_id` in %v", s)
+			q := fmt.Sprintf("delete from `rdioScannerDirWatches` where `_id` in %v", s)
 			if _, err = db.Exec(q); err != nil {
 				return formatError(err)
 			}
@@ -946,7 +996,7 @@ func (dirwatches *Dirwatches) Write(db *Database) error {
 		if count == 0 {
 			idVal, hasId := dirwatch.Id.(uint)
 			if db.Config.DbType == DbTypePostgres && (!hasId || idVal == 0) {
-				_, err = db.Exec("insert into `rdioScannerDirWatches` (`delay`, `deleteAfter`, `directory`, `disabled`, `extension`, `frequency`, `mask`, `order`, `systemId`, `talkgroupId`, `type`, `usePolling`) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", dirwatch.Delay, dirwatch.DeleteAfter, dirwatch.Directory, dirwatch.Disabled, dirwatch.Extension, dirwatch.Frequency, dirwatch.Mask, dirwatch.Order, dirwatch.SystemId, dirwatch.TalkgroupId, dirwatch.Kind, dirwatch.UsePolling)
+				err = db.ExecInsert("rdioScannerDirWatches", "_id", "insert into `rdioScannerDirWatches` (`delay`, `deleteAfter`, `directory`, `disabled`, `extension`, `frequency`, `mask`, `order`, `systemId`, `talkgroupId`, `type`, `usePolling`) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", dirwatch.Delay, dirwatch.DeleteAfter, dirwatch.Directory, dirwatch.Disabled, dirwatch.Extension, dirwatch.Frequency, dirwatch.Mask, dirwatch.Order, dirwatch.SystemId, dirwatch.TalkgroupId, dirwatch.Kind, dirwatch.UsePolling)
 			} else {
 				_, err = db.Exec("insert into `rdioScannerDirWatches` (`_id`, `delay`, `deleteAfter`, `directory`, `disabled`, `extension`, `frequency`, `mask`, `order`, `systemId`, `talkgroupId`, `type`, `usePolling`) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", dirwatch.Id, dirwatch.Delay, dirwatch.DeleteAfter, dirwatch.Directory, dirwatch.Disabled, dirwatch.Extension, dirwatch.Frequency, dirwatch.Mask, dirwatch.Order, dirwatch.SystemId, dirwatch.TalkgroupId, dirwatch.Kind, dirwatch.UsePolling)
 			}
@@ -979,12 +1029,21 @@ func (dirwatch *Dirwatch) isDir(d string) bool {
 func (dirwatch *Dirwatch) walkDir(d string) error {
 	dfs := os.DirFS(d)
 
+	dirwatch.mutex.Lock()
+	watcher := dirwatch.watcher
+	dirwatch.mutex.Unlock()
+
+	// Stopped while this directory was being noticed: nothing to add it to.
+	if watcher == nil {
+		return nil
+	}
+
 	return fs.WalkDir(dfs, ".", func(p string, _ fs.DirEntry, err error) error {
 		fp := filepath.Join(d, p)
 		if dirwatch.isDir(fp) {
 			if !dirwatch.dirs[fp] {
 				dirwatch.dirs[fp] = true
-				dirwatch.watcher.Add(fp)
+				watcher.Add(fp)
 			}
 		}
 		return err

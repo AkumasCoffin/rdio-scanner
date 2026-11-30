@@ -130,7 +130,11 @@ func (p *PublicApi) listCalls(w http.ResponseWriter, r *http.Request, apikey *Ap
 		}
 	}
 
-	df := p.Controller.Database.DateTimeFormat
+	// Bound as UTC times rather than written into the statement. As text they
+	// kept the offset the caller sent, compared against rows stored in UTC —
+	// so a window given in local time missed its calls by that offset.
+	whereArgs := []any{}
+
 	parseTime := func(v string) (time.Time, bool) {
 		for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05Z", "2006-01-02 15:04:05", "2006-01-02"} {
 			if t, err := time.Parse(layout, v); err == nil {
@@ -144,12 +148,14 @@ func (p *PublicApi) listCalls(w http.ResponseWriter, r *http.Request, apikey *Ap
 	}
 	if s := q.Get("from"); s != "" {
 		if t, ok := parseTime(s); ok {
-			where = append(where, fmt.Sprintf("`dateTime` >= '%s'", t.Format(df)))
+			where = append(where, "`dateTime` >= ?")
+			whereArgs = append(whereArgs, t.UTC())
 		}
 	}
 	if s := q.Get("to"); s != "" {
 		if t, ok := parseTime(s); ok {
-			where = append(where, fmt.Sprintf("`dateTime` <= '%s'", t.Format(df)))
+			where = append(where, "`dateTime` <= ?")
+			whereArgs = append(whereArgs, t.UTC())
 		}
 	}
 	// Free-text search runs over whatever columns plugins registered as
@@ -158,14 +164,26 @@ func (p *PublicApi) listCalls(w http.ResponseWriter, r *http.Request, apikey *Ap
 	// and returning everything.
 	searchExtensions := p.Controller.PluginSearchExtensions()
 	if s := strings.TrimSpace(q.Get("q")); s != "" {
-		esc := strings.ReplaceAll(s, "'", "''")
+		// Bound, and escaped as a pattern, for the reasons likeContains gives:
+		// spliced in with only its apostrophes doubled, a backslash in the
+		// term ended the literal on MySQL and MariaDB and the rest ran as SQL,
+		// which let a key scoped to one system read past its scope.
+		pattern, escapeClause := likeContains(p.Controller.Database, s)
+
+		// Case-insensitive on every backend, as the webapp's search is. LIKE
+		// already is on SQLite and MySQL; Postgres needs the other spelling.
+		op := "like"
+		if p.Controller.Database.Config.DbType == DbTypePostgres {
+			op = "ilike"
+		}
 
 		predicates := []string{}
 		for _, extension := range searchExtensions {
 			predicates = append(predicates, fmt.Sprintf(
-				"exists (select 1 from `%s` where `%s`.`%s` = `rdioScannerCalls`.`id` and `%s`.`%s` like '%%%s%%')",
-				extension.table, extension.table, extension.key, extension.table, extension.text, esc,
+				"exists (select 1 from `%s` where `%s`.`%s` = `rdioScannerCalls`.`id` and `%s`.`%s` %s ?%s)",
+				extension.table, extension.table, extension.key, extension.table, extension.text, op, escapeClause,
 			))
+			whereArgs = append(whereArgs, pattern)
 		}
 
 		if len(predicates) > 0 {
@@ -209,7 +227,7 @@ func (p *PublicApi) listCalls(w http.ResponseWriter, r *http.Request, apikey *Ap
 
 	var count uint
 	countQuery := fmt.Sprintf("select count(*) from `rdioScannerCalls` where %s", whereSQL)
-	if err := db.QueryRow(countQuery).Scan(&count); err != nil && err != sql.ErrNoRows {
+	if err := db.QueryRow(countQuery, whereArgs...).Scan(&count); err != nil && err != sql.ErrNoRows {
 		p.writeError(w, http.StatusInternalServerError, fmt.Sprintf("count: %v", err))
 		return
 	}
@@ -218,7 +236,7 @@ func (p *PublicApi) listCalls(w http.ResponseWriter, r *http.Request, apikey *Ap
 		"select `id`, `dateTime`, `system`, `talkgroup` from `rdioScannerCalls` where %s order by `dateTime` %s limit %d offset %d",
 		whereSQL, order, limit, offset,
 	)
-	rows, err := db.Query(listQuery)
+	rows, err := db.Query(listQuery, whereArgs...)
 	if err != nil && err != sql.ErrNoRows {
 		p.writeError(w, http.StatusInternalServerError, fmt.Sprintf("query: %v", err))
 		return
