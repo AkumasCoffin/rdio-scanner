@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### In 6.14.6-beta.4
+
+- **Share links open on the call's own conversation.** A `?call=` link set the
+  search to the call's whole day, every channel. It now shows the call's
+  talkgroup from five minutes before the call to five minutes after, with the
+  other filters cleared, so the calls around it are what you see.
+- **Share links find their call.** While the call's details loaded, the link
+  searched with the filters left from last time and paged through up to 2,000
+  calls looking for one that was not in that list: the list scrolled a long
+  way and stopped without showing it. It now waits for the call, searches
+  around it, and then goes to the row.
+- **A linked call stays highlighted until it has been played**, instead of
+  fading after eight seconds. A link to a call that never loads falls back to
+  a normal list after ten seconds.
+
 ### In 6.14.6-beta.3
 
 - **Queued calls play in the order they happened.** Calls reach a listener in
