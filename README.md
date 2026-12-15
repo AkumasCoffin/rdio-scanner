@@ -303,8 +303,8 @@ settings, Umami analytics) is set via the admin UI at `/admin`.
   wire so the browser renders every bucket in the viewer's local timezone.
 - **Search redesign** — card-row layout, sticky filter grid, full transcripts
   inline, debounced transcript search, share-link deep linking (`?call=<id>`
-  opens search, anchors the date, highlights the row, autoplays on first
-  gesture).
+  opens search filtered to that call's talkgroup, 5 minutes either side of
+  it, highlights the row, autoplays on first gesture).
 - **LCD redesign** — live transcript box with LED-color-coded styling, 15-row
   history with inline transcripts, persistent call info between calls.
 - **Native Android client** in `android/` — Kotlin + Compose, multi-connection
