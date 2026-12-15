@@ -27,7 +27,6 @@ import { RdioScannerComponent } from './rdio-scanner.component';
 import { RdioScannerService } from './rdio-scanner.service';
 import { RdioScannerMainComponent } from './main/main.component';
 import { RdioScannerSupportComponent } from './main/support/support.component';
-import { RdioScannerNativeModule } from './native/native.module';
 import { RdioScannerPluginHostService } from './plugins/plugin-host.service';
 import { RdioScannerPluginPageComponent } from './plugins/plugin-page.component';
 import { RdioScannerPluginViewComponent } from './plugins/plugin-view.component';
@@ -55,7 +54,6 @@ import { RdioScannerPublicStatsComponent } from './stats/public-stats.component'
         AppSharedModule,
         HttpClientModule,
         NgChartsModule,
-        RdioScannerNativeModule,
     ],
     providers: [
         RdioScannerPluginHostService,

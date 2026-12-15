@@ -5,9 +5,13 @@
   user-select: none;
 }
 
+// ---------------------------------------------------------------------------
+// Presets
+// ---------------------------------------------------------------------------
+
 .presets-section {
-  margin-bottom: 1.5rem;
-  padding: 1rem;
+  margin-bottom: 12px;
+  padding: 12px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
@@ -15,9 +19,11 @@
 
 .presets-header {
   display: flex;
-  justify-content: space-between;
+  flex-wrap: wrap;
   align-items: center;
-  margin-bottom: 1rem;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
 
   h3 {
     margin: 0;
@@ -27,119 +33,100 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
   }
-
-  .presets-actions {
-    display: flex;
-    gap: 0.5rem;
-    flex-wrap: wrap;
-    align-items: center;
-    flex-shrink: 0;
-  }
-
 }
 
-// Custom button class for preset actions - doesn't inherit rdio-button-mini
-// Placed outside .presets-header to ensure proper scoping
-.preset-action-btn {
-  display: flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  gap: 0.5rem !important;
-  padding: 0.6rem 1rem !important;
-  font-size: 0.85rem !important;
-  font-weight: 600 !important;
-  height: auto !important;
-  min-height: 38px !important;
-  line-height: 1.4 !important;
-  white-space: nowrap !important;
-  overflow: visible !important;
-  text-overflow: clip !important;
-  color: var(--text-main) !important;
-  background: rgba(var(--surface-panel-rgb), 0.9) !important;
-  border: 1px solid rgba(var(--line-rgb), 0.3) !important;
-  border-radius: 8px !important;
-  cursor: pointer !important;
-  transition: all 0.2s ease !important;
-  margin: 0 !important;
-  width: auto !important;
-  min-width: fit-content !important;
-  max-width: none !important;
-  flex-shrink: 0 !important;
-  flex-grow: 0 !important;
-  flex-basis: auto !important;
-  position: static !important;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3) !important;
-  backdrop-filter: blur(4px) !important;
-  font-family: inherit !important;
+.presets-actions,
+.preset-controls {
+  display: flex;
+  gap: 6px;
+}
 
-  &:hover {
-    background: rgba(var(--surface-raised-rgb), 0.9) !important;
-    border-color: var(--accent) !important;
-    color: var(--accent) !important;
-    transform: translateY(-1px) !important;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4) !important;
-  }
+// Preset buttons size to their content instead of the percentage grid the
+// talkgroup buttons use, and carry no status LED.
+.presets-section .rdio-button-mini {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: auto;
+  min-width: 0;
+  height: 34px;
+  margin: 0;
+  padding: 0 10px;
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
 
-  &:active {
-    transform: translateY(0) scale(0.98) !important;
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3) !important;
-  }
-
-  &:focus {
-    outline: 0 !important;
+  &::after {
+    display: none;
   }
 
   mat-icon {
-    font-size: 20px !important;
-    width: 20px !important;
-    height: 20px !important;
-    line-height: 20px !important;
-    display: inline-flex !important;
-    align-items: center !important;
-    justify-content: center !important;
-    color: inherit !important;
-    flex-shrink: 0 !important;
-    flex-grow: 0 !important;
-    margin: 0 !important;
-    padding: 0 !important;
+    width: 18px;
+    height: 18px;
+    font-size: 18px;
+    line-height: 18px;
+  }
+
+  &.preset-on,
+  &.preset-off {
+    min-width: 52px;
+  }
+
+  &.preset-on {
+    background: radial-gradient(circle at 0 0, rgba(var(--state-success-rgb), 0.3), rgba(var(--surface-panel-rgb), 0.9));
+    border-color: rgba(var(--state-success-rgb), 0.5);
+  }
+
+  &.preset-off {
+    background: radial-gradient(circle at 0 0, rgba(var(--state-danger-rgb), 0.3), rgba(var(--surface-panel-rgb), 0.9));
+    border-color: rgba(var(--state-danger-rgb), 0.5);
+  }
+
+  &.preset-edit,
+  &.preset-delete {
+    width: 34px;
+    padding: 0;
   }
 }
 
 .presets-list {
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
+  gap: 6px;
 }
 
 .preset-item {
   display: flex;
-  justify-content: space-between;
+  flex-wrap: wrap;
   align-items: center;
-  padding: 0.6rem 0.8rem;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
   background: rgba(var(--surface-panel-rgb), 0.5);
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  transition: all 0.2s ease;
-  min-width: 0; // Allow flex items to shrink if needed, but buttons have flex-shrink: 0
+  transition: border-color 0.2s ease;
 
-  &:hover {
-    background: rgba(var(--surface-raised-rgb), 0.7);
-    border-color: var(--accent);
+  @media (hover: hover) {
+    &:hover {
+      border-color: var(--accent);
+    }
   }
 }
 
 .preset-info {
   display: flex;
   flex-direction: column;
-  gap: 0.2rem;
-  flex: 1;
-  min-width: 0; // Allow text to truncate if needed
-  overflow: hidden;
+  gap: 2px;
+  flex: 1 1 140px;
+  min-width: 0;
 
   .preset-name {
     font-weight: 600;
     color: var(--text-main);
     font-size: 0.9rem;
+    overflow-wrap: anywhere;
   }
 
   .preset-count {
@@ -149,151 +136,8 @@
 }
 
 .preset-controls {
-  display: flex;
-  gap: 0.5rem;
-  align-items: center;
-  flex-shrink: 0 !important;
-  flex-wrap: nowrap;
-}
-
-// Custom button class for preset controls - doesn't inherit rdio-button-mini
-.preset-control-btn {
-  // Base styles for all preset control buttons
-  display: flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  gap: 0.4rem !important;
-  min-width: fit-content !important;
-  padding: 0.5rem 0.9rem !important;
-  height: auto !important;
-  min-height: 38px !important;
-  font-size: 0.85rem !important;
-  font-weight: 600 !important;
-  line-height: 1.4 !important;
-  white-space: nowrap !important;
-  border-radius: 8px !important;
-  cursor: pointer !important;
-  transition: all 0.2s ease !important;
-  overflow: visible !important;
-  text-overflow: clip !important;
-  margin: 0 !important;
-  width: auto !important;
-  max-width: none !important;
-  flex-shrink: 0 !important;
-  flex-grow: 0 !important;
-  flex-basis: auto !important;
-  position: static !important;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3) !important;
-  backdrop-filter: blur(4px) !important;
-  color: var(--text-main) !important;
-  background: rgba(var(--surface-panel-rgb), 0.9) !important;
-  border: 1px solid rgba(var(--line-rgb), 0.3) !important;
-  font-family: inherit !important;
-
-  &:hover {
-    transform: translateY(-1px) !important;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4) !important;
-  }
-
-  &:active {
-    transform: translateY(0) scale(0.98) !important;
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3) !important;
-  }
-
-  &:focus {
-    outline: 0 !important;
-  }
-
-  mat-icon {
-    font-size: 20px !important;
-    width: 20px !important;
-    height: 20px !important;
-    line-height: 20px !important;
-    display: inline-flex !important;
-    align-items: center !important;
-    justify-content: center !important;
-    color: inherit !important;
-    flex-shrink: 0 !important;
-    flex-grow: 0 !important;
-    margin: 0 !important;
-    padding: 0 !important;
-  }
-
-  &.preset-on {
-    background: radial-gradient(circle at 0 0, rgba(var(--state-success-rgb), 0.4), rgba(var(--surface-panel-rgb), 0.95)) !important;
-    border: 2px solid rgba(var(--state-success-rgb), 0.6) !important;
-    color: var(--state-success-text) !important;
-    font-weight: 700 !important;
-    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.3) !important;
-
-    &:hover {
-      background: radial-gradient(circle at 0 0, rgba(var(--state-success-rgb), 0.6), rgba(var(--surface-panel-rgb), 1)) !important;
-      border-color: rgba(var(--state-success-rgb), 0.8) !important;
-      color: var(--state-success-text-strong) !important;
-      box-shadow: 0 0 8px rgba(var(--state-success-rgb), 0.4) !important;
-    }
-
-    mat-icon {
-      color: var(--state-success-text) !important;
-      filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.3)) !important;
-    }
-  }
-
-  &.preset-off {
-    background: radial-gradient(circle at 0 0, rgba(var(--state-danger-rgb), 0.4), rgba(var(--surface-panel-rgb), 0.95)) !important;
-    border: 2px solid rgba(var(--state-danger-rgb), 0.6) !important;
-    color: var(--state-danger-text-dim) !important;
-    font-weight: 700 !important;
-    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.3) !important;
-
-    &:hover {
-      background: radial-gradient(circle at 0 0, rgba(var(--state-danger-rgb), 0.6), rgba(var(--surface-panel-rgb), 1)) !important;
-      border-color: rgba(var(--state-danger-rgb), 0.8) !important;
-      color: var(--state-danger-text) !important;
-      box-shadow: 0 0 8px rgba(var(--state-danger-rgb), 0.4) !important;
-    }
-
-    mat-icon {
-      color: var(--state-danger-text-dim) !important;
-      filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.3)) !important;
-    }
-  }
-
-  &.preset-edit {
-    background: rgba(var(--state-info-rgb), 0.3) !important;
-    border: 2px solid rgba(var(--state-info-rgb), 0.5) !important;
-    color: var(--state-info-text-dim) !important;
-    font-weight: 600 !important;
-
-    &:hover {
-      background: rgba(var(--state-info-rgb), 0.4) !important;
-      border-color: rgba(var(--state-info-rgb), 0.7) !important;
-      color: var(--state-info-text) !important;
-      box-shadow: 0 0 8px rgba(var(--state-info-rgb), 0.3) !important;
-    }
-
-    mat-icon {
-      color: var(--state-info-text-dim) !important;
-    }
-  }
-
-  &.preset-delete {
-    background: rgba(var(--state-danger-rgb), 0.3) !important;
-    border: 2px solid rgba(var(--state-danger-rgb), 0.5) !important;
-    color: var(--state-danger-text-dim) !important;
-    font-weight: 600 !important;
-
-    &:hover {
-      background: rgba(var(--state-danger-rgb), 0.4) !important;
-      border-color: rgba(var(--state-danger-rgb), 0.7) !important;
-      color: var(--state-danger-text) !important;
-      box-shadow: 0 0 8px rgba(var(--state-danger-rgb), 0.3) !important;
-    }
-
-    mat-icon {
-      color: var(--state-danger-text-dim) !important;
-    }
-  }
+  flex: 0 0 auto;
+  margin-left: auto;
 }
 
 .presets-empty {
@@ -304,21 +148,9 @@
   font-style: italic;
 }
 
-.rdio-button-mini {
-  &:nth-last-child(2) {
-    margin-left: auto;
-  }
-
-  &.all-off {
-    background: radial-gradient(circle at 0 0, rgba(var(--state-danger-rgb), 0.3), rgba(var(--surface-panel-rgb), 0.9));
-    border-color: rgba(var(--state-danger-rgb), 0.5);
-  }
-
-  &.all-on {
-    background: radial-gradient(circle at 0 0, rgba(var(--state-success-rgb), 0.3), rgba(var(--surface-panel-rgb), 0.9));
-    border-color: rgba(var(--state-success-rgb), 0.5);
-  }
-}
+// ---------------------------------------------------------------------------
+// Talkgroup grid
+// ---------------------------------------------------------------------------
 
 .fieldset {
   border-color: var(--border-subtle);
@@ -349,117 +181,76 @@
     flex-wrap: wrap;
     justify-content: space-evenly;
   }
+
+  .rdio-button-mini {
+    width: calc(12.5% - 4px);
+
+    // OFF / ON sit at the end of the last row.
+    &:nth-last-child(2) {
+      margin-left: auto;
+    }
+
+    &.all-off {
+      background: radial-gradient(circle at 0 0, rgba(var(--state-danger-rgb), 0.3), rgba(var(--surface-panel-rgb), 0.9));
+      border-color: rgba(var(--state-danger-rgb), 0.5);
+    }
+
+    &.all-on {
+      background: radial-gradient(circle at 0 0, rgba(var(--state-success-rgb), 0.3), rgba(var(--surface-panel-rgb), 0.9));
+      border-color: rgba(var(--state-success-rgb), 0.5);
+    }
+  }
 }
 
+// Labels wrap onto extra lines instead of being clipped, so a row grows to
+// fit its longest label.
 .rdio-button {
   width: calc(25% - 4px);
-}
-
-// Only apply percentage width to buttons OUTSIDE presets section
-.fieldset .rdio-button-mini {
-  width: calc(12.5% - 4px);
-}
-
-// Preset buttons get auto width
-.presets-section .rdio-button-mini {
-  width: auto;
-  min-width: 80px;
-  flex-shrink: 0;
-  padding: 0.6rem 1rem;
   height: auto;
-  min-height: 38px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.5rem;
-  white-space: nowrap;
-  overflow: visible;
+  min-height: 40px;
+  padding: 4px 8px;
+  overflow-wrap: break-word;
+  hyphens: auto;
 }
 
-// CRITICAL: Override rdio-button-mini for preset buttons - MUST come after base rule
-// This prevents percentage-based width from squashing preset buttons
-// Using ::ng-deep to pierce Angular view encapsulation
-::ng-deep .presets-section .presets-actions .rdio-button-mini,
-::ng-deep .presets-section .preset-controls .rdio-button-mini {
-  width: auto !important;
-  min-width: 80px !important;
-  max-width: none !important;
-  flex-shrink: 0 !important;
-  flex-grow: 0 !important;
-  flex-basis: auto !important;
-  padding: 0.6rem 1rem !important;
-  height: auto !important;
-  min-height: 38px !important;
-  line-height: 1.4 !important;
-  font-size: 0.85rem !important;
-  overflow: visible !important;
-  white-space: nowrap !important;
-  text-overflow: clip !important;
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  gap: 0.5rem !important;
-  position: static !important;
-  margin: 0 !important;
+// Phones: three talkgroups per row, tighter lettering, and the preset
+// buttons share the full width instead of running off the screen.
+@media (max-width: 479px) {
+  .rdio-button {
+    width: calc(33.333% - 4px);
+    min-width: 0;
+    padding: 4px 6px;
+    letter-spacing: 0.02em;
+  }
+
+  .fieldset .rdio-button-mini {
+    width: calc(16.666% - 4px);
+  }
+
+  .presets-actions {
+    width: 100%;
+
+    .rdio-button-mini {
+      flex: 1 1 0;
+    }
+  }
+
+  .preset-controls {
+    width: 100%;
+
+    .preset-on,
+    .preset-off {
+      flex: 1 1 0;
+    }
+  }
 }
 
-// Also add without ::ng-deep for maximum compatibility
-.presets-section .presets-actions .rdio-button-mini,
-.presets-section .preset-controls .rdio-button-mini {
-  width: auto !important;
-  min-width: 80px !important;
-  max-width: none !important;
-  flex-shrink: 0 !important;
-  flex-grow: 0 !important;
-  flex-basis: auto !important;
-  padding: 0.6rem 1rem !important;
-  height: auto !important;
-  min-height: 38px !important;
-  line-height: 1.4 !important;
-  font-size: 0.85rem !important;
-  overflow: visible !important;
-  white-space: nowrap !important;
-  text-overflow: clip !important;
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  gap: 0.5rem !important;
-  position: static !important;
-  margin: 0 !important;
-}
-
-::ng-deep .presets-section .presets-actions .rdio-button-mini::before,
-::ng-deep .presets-section .presets-actions .rdio-button-mini::after,
-::ng-deep .presets-section .preset-controls .rdio-button-mini::before,
-::ng-deep .presets-section .preset-controls .rdio-button-mini::after {
-  display: none !important;
-}
-
-::ng-deep .presets-section .presets-actions .rdio-button-mini mat-icon,
-::ng-deep .presets-section .preset-controls .rdio-button-mini mat-icon {
-  font-size: 20px !important;
-  width: 20px !important;
-  height: 20px !important;
-  line-height: 20px !important;
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  flex-shrink: 0 !important;
-  flex-grow: 0 !important;
-  margin: 0 !important;
-  padding: 0 !important;
-}
-
-::ng-deep .presets-section .preset-controls .rdio-button-mini.preset-edit,
-::ng-deep .presets-section .preset-controls .rdio-button-mini.preset-delete {
-  min-width: 44px !important;
-  padding: 0.5rem !important;
-}
-
-.presets-section .preset-controls .rdio-button-mini.preset-edit,
-.presets-section .preset-controls .rdio-button-mini.preset-delete {
-  min-width: 44px !important;
-  padding: 0.5rem !important;
+// The narrowest phones: one size down so long words (CORPORATION) still fit.
+@media (max-width: 379px) {
+  .rdio-button {
+    font-size: 11px;
+    letter-spacing: 0;
+  }
 }
 
 @media (min-width: 720px) {

@@ -17,13 +17,11 @@
  * ****************************************************************************
  */
 
-import { AfterViewInit, Component, ElementRef, HostListener, OnDestroy, OnInit, ViewChild } from '@angular/core';
+import { AfterViewInit, Component, ElementRef, HostListener, OnDestroy, ViewChild } from '@angular/core';
 import { MatSidenav } from '@angular/material/sidenav';
-import { MatSnackBar } from '@angular/material/snack-bar';
-import { Subscription, timer } from 'rxjs';
+import { Subscription } from 'rxjs';
 import { RdioScannerEvent, RdioScannerLivefeedMode } from './rdio-scanner';
 import { RdioScannerService } from './rdio-scanner.service';
-import { RdioScannerNativeComponent } from './native/native.component';
 import { RdioScannerPublicStatsComponent } from './stats/public-stats.component';
 import { RdioScannerPluginHostService, RegisteredPluginView } from './plugins/plugin-host.service';
 import { RdioScannerSearchComponent } from './search/search.component';
@@ -33,7 +31,7 @@ import { RdioScannerSearchComponent } from './search/search.component';
     styleUrls: ['./rdio-scanner.component.scss'],
     templateUrl: './rdio-scanner.component.html',
 })
-export class RdioScannerComponent implements AfterViewInit, OnDestroy, OnInit {
+export class RdioScannerComponent implements AfterViewInit, OnDestroy {
     private eventSubscription = this.rdioScannerService.event.subscribe((event: RdioScannerEvent) => this.eventHandler(event));
 
     private livefeedMode: RdioScannerLivefeedMode = RdioScannerLivefeedMode.Offline;
@@ -58,7 +56,6 @@ export class RdioScannerComponent implements AfterViewInit, OnDestroy, OnInit {
     private pluginViewsSub: Subscription | undefined;
 
     constructor(
-        private matSnackBar: MatSnackBar,
         private ngElementRef: ElementRef,
         private pluginHost: RdioScannerPluginHostService,
         private rdioScannerService: RdioScannerService,
@@ -135,30 +132,6 @@ export class RdioScannerComponent implements AfterViewInit, OnDestroy, OnInit {
     ngOnDestroy(): void {
         this.eventSubscription.unsubscribe();
         this.pluginViewsSub?.unsubscribe();
-    }
-
-    ngOnInit(): void {
-
-        /*
-         * BEGIN OF RED TAPE:
-         * 
-         * By modifying, deleting or disabling the following lines, you harm
-         * the open source project and its author.  Rdio Scanner represents a lot of
-         * investment in time, support, testing and hardware.
-         * 
-         * Be respectful, sponsor the project if you can, use native apps when possible.
-         * 
-         */
-        timer(10000).subscribe(() => {
-            const ua: string = navigator.userAgent;
-
-            if (ua.includes('Android') || ua.includes('iPad') || ua.includes('iPhone')) {
-                this.matSnackBar.openFromComponent(RdioScannerNativeComponent, { panelClass: 'snackbar-white' });
-            }
-        });
-        /**
-         * END OF RED TAPE.
-         */
     }
 
     scrollTop(e: HTMLElement): void {

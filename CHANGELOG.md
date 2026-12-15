@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### In 6.14.6-beta.5
+
+- **Talkgroup selection fits a phone screen.** The preset buttons (ADD,
+  EXPORT, IMPORT, and each preset's ON, OFF, edit and delete) ran off the
+  right of the screen. They now drop under the heading and share the width,
+  and a preset's full name shows. Talkgroup buttons are three to a row on
+  phones, and long labels wrap instead of being cut off. Desktop is unchanged.
+- **No more "works natively" popup.** Phones no longer get a snackbar after
+  ten seconds pointing to the app stores.
+
 ### In 6.14.6-beta.4
 
 - **Share links open on the call's own conversation.** A `?call=` link set the
