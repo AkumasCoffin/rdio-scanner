@@ -74,6 +74,9 @@ const AUTO_LOAD_WITHIN = 15;
  */
 const DEEP_LINK_MAX_CHUNKS = 20;
 
+/** Minutes either side of a share-linked call that its search window covers. */
+const DEEP_LINK_CONTEXT_MIN = 5;
+
 /**
  * How often an open list asks for calls received since it loaded, and how many
  * it asks for.
@@ -2377,15 +2380,35 @@ export class RdioScannerSearchComponent implements AfterViewInit, OnDestroy, OnI
                 this.callPending = undefined;
             }
 
-            // If this call matches a pending deep-link focus, use its dateTime
-            // to anchor the date filter and kick off a refined search that
-            // brings the row within a chunk or two of the top.
+            // If this call matches a pending deep-link focus, narrow the search
+            // to the call's own talkgroup, DEEP_LINK_CONTEXT_MIN either side of
+            // it, so a share link lands on the conversation around the call
+            // rather than a whole day of every channel.
             if (this.pendingFocusCallId && event.call?.id === this.pendingFocusCallId && event.call?.dateTime) {
                 this.pendingFocusCallId = undefined;
                 const dt = event.call.dateTime instanceof Date ? event.call.dateTime : new Date(event.call.dateTime);
                 if (!isNaN(dt.getTime())) {
-                    const day = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate());
-                    this.form.patchValue({ range: { start: day, end: day }, timeStart: '', timeStop: '' });
+                    const pad = DEEP_LINK_CONTEXT_MIN * 60 * 1000;
+                    const from = new Date(dt.getTime() - pad);
+                    const to = new Date(dt.getTime() + pad);
+                    const dayOf = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+                    const clock = (d: Date) =>
+                        `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+                    // Across midnight the range spans both days and the clock
+                    // slice wraps (23:58-00:08), which the server supports.
+                    // Other filters are cleared so none of them can hide the
+                    // calls either side.
+                    this.form.patchValue({
+                        q: '',
+                        range: { start: dayOf(from), end: dayOf(to) },
+                        timeStart: clock(from),
+                        timeStop: clock(to),
+                        systems: [],
+                        talkgroups: [`${event.call.system}:${event.call.talkgroup}`],
+                        groups: [],
+                        tags: [],
+                        presence: '',
+                    });
                     this.rebuildChips();
                     this.persistFilters();
                     this.deepLinkChunks = 0;
