@@ -77,6 +77,9 @@ const DEEP_LINK_MAX_CHUNKS = 20;
 /** Minutes either side of a share-linked call that its search window covers. */
 const DEEP_LINK_CONTEXT_MIN = 5;
 
+/** How long a share link waits for its call's details before giving up on it. */
+const DEEP_LINK_FALLBACK_MS = 10000;
+
 /**
  * How often an open list asks for calls received since it loaded, and how many
  * it asks for.
@@ -340,11 +343,15 @@ export class RdioScannerSearchComponent implements AfterViewInit, OnDestroy, OnI
     private transcribePoller?: number;
 
     // Deep-link focus state. When a user lands on ?call=<id>, we highlight
-    // that call's row and scroll to it. Cleared on any user-driven form
-    // change so normal searches don't carry the highlight.
+    // that call's row and scroll to it. The highlight stays until the call
+    // has been played through, and is cleared on any user-driven form change
+    // so normal searches don't carry it.
     highlightedCallId: number | undefined;
     private pendingFocusCallId: number | undefined;
-    private highlightClearTimer: ReturnType<typeof setTimeout> | undefined;
+    /** Set once the highlighted call's audio has actually started. */
+    private highlightPlayed = false;
+    /** Falls back to a plain search when the linked call's details never arrive. */
+    private focusFallbackTimer: ReturnType<typeof setTimeout> | undefined;
     private deepLinkChunks = 0;
 
     @Output() focusedCall = new EventEmitter<number>();
@@ -417,7 +424,7 @@ export class RdioScannerSearchComponent implements AfterViewInit, OnDestroy, OnI
         if (this.qDebounce) clearTimeout(this.qDebounce);
         if (this.searchDebounce) clearTimeout(this.searchDebounce);
         if (this.tgDebounce) clearTimeout(this.tgDebounce);
-        if (this.highlightClearTimer) clearTimeout(this.highlightClearTimer);
+        if (this.focusFallbackTimer) clearTimeout(this.focusFallbackTimer);
         if (this.transcribePoller !== undefined) window.clearInterval(this.transcribePoller);
         this.transcribeWaiting.clear();
     }
@@ -1489,37 +1496,37 @@ export class RdioScannerSearchComponent implements AfterViewInit, OnDestroy, OnI
 
         this.highlightedCallId = id;
         this.pendingFocusCallId = id;
+        this.highlightPlayed = false;
         this.deepLinkChunks = 0;
 
-        if (this.highlightClearTimer) {
-            clearTimeout(this.highlightClearTimer);
-            this.highlightClearTimer = undefined;
-        }
-
         // Kick playback and metadata fetch. The `call` event handler below
-        // uses the returned dateTime to set the date filter, re-search, and
-        // highlight. Playback runs alongside, which is fine — the user asked
-        // for a clickable share link that takes them to the call.
+        // uses the returned call to set the talkgroup and time window,
+        // re-search, and highlight. Playback runs alongside, which is fine —
+        // the user asked for a clickable share link that takes them to the call.
         this.rdioScannerService.loadAndPlay(id);
 
-        // Also fire an initial search immediately so the panel isn't blank
-        // while the call metadata is in flight.
-        if (!this.resultsPending) {
-            this.searchCalls();
+        // No search with the old filters in the meantime. It used to run here,
+        // and with the call nowhere in it resolveHighlight walked chunk after
+        // chunk looking for it — the list scrolled a long way and then
+        // stopped, never showing the call. The progress bar covers the wait,
+        // and it also stops the first-config prefetch from starting one.
+        this.resultsPending = true;
+
+        if (this.focusFallbackTimer) {
+            clearTimeout(this.focusFallbackTimer);
         }
+
+        // A call that no longer exists never answers; show a normal list.
+        this.focusFallbackTimer = setTimeout(() => {
+            this.focusFallbackTimer = undefined;
+            if (this.pendingFocusCallId === id) {
+                this.pendingFocusCallId = undefined;
+                this.highlightedCallId = undefined;
+                this.searchCalls();
+            }
+        }, DEEP_LINK_FALLBACK_MS);
 
         this.ngChangeDetectorRef.detectChanges();
-    }
-
-    private clearHighlightSoon(delayMs = 8000): void {
-        if (this.highlightClearTimer) {
-            clearTimeout(this.highlightClearTimer);
-        }
-        this.highlightClearTimer = setTimeout(() => {
-            this.highlightedCallId = undefined;
-            this.highlightClearTimer = undefined;
-            this.ngChangeDetectorRef.detectChanges();
-        }, delayMs);
     }
 
     /**
@@ -2376,6 +2383,13 @@ export class RdioScannerSearchComponent implements AfterViewInit, OnDestroy, OnI
         if ('call' in event) {
             this.call = event.call;
 
+            // The highlight lasts until the linked call has been heard: once
+            // its audio has started, the next call (or none) ends it.
+            if (this.highlightedCallId && this.highlightPlayed && event.call?.id !== this.highlightedCallId) {
+                this.highlightedCallId = undefined;
+                this.highlightPlayed = false;
+            }
+
             if (this.callPending) {
                 this.callPending = undefined;
             }
@@ -2386,6 +2400,10 @@ export class RdioScannerSearchComponent implements AfterViewInit, OnDestroy, OnI
             // rather than a whole day of every channel.
             if (this.pendingFocusCallId && event.call?.id === this.pendingFocusCallId && event.call?.dateTime) {
                 this.pendingFocusCallId = undefined;
+                if (this.focusFallbackTimer) {
+                    clearTimeout(this.focusFallbackTimer);
+                    this.focusFallbackTimer = undefined;
+                }
                 const dt = event.call.dateTime instanceof Date ? event.call.dateTime : new Date(event.call.dateTime);
                 if (!isNaN(dt.getTime())) {
                     const pad = DEEP_LINK_CONTEXT_MIN * 60 * 1000;
@@ -2409,11 +2427,12 @@ export class RdioScannerSearchComponent implements AfterViewInit, OnDestroy, OnI
                         tags: [],
                         presence: '',
                     });
+                    this.refreshOptions();
                     this.rebuildChips();
                     this.persistFilters();
-                    this.deepLinkChunks = 0;
-                    this.searchCalls();
                 }
+                this.deepLinkChunks = 0;
+                this.searchCalls();
             }
         }
 
@@ -2471,6 +2490,10 @@ export class RdioScannerSearchComponent implements AfterViewInit, OnDestroy, OnI
             this.callPending = event.playbackPending;
         }
 
+        if (typeof event.time === 'number' && event.time > 0 && this.call?.id === this.highlightedCallId) {
+            this.highlightPlayed = true;
+        }
+
         if ('pause' in event) {
             this.paused = event.pause || false;
         }
@@ -2492,14 +2515,13 @@ export class RdioScannerSearchComponent implements AfterViewInit, OnDestroy, OnI
 
         if (index >= 0) {
             this.scrollHighlightedIntoView(index);
-            // Highlight fades after a short while so it doesn't stay stuck
-            // forever if the user scrolls around.
-            this.clearHighlightSoon();
 
             return;
         }
 
-        if (!this.exhausted && this.deepLinkChunks < DEEP_LINK_MAX_CHUNKS) {
+        // Only walk further once the list is the one narrowed to the call.
+        // Before that the call need not be in it at all.
+        if (!this.pendingFocusCallId && !this.exhausted && this.deepLinkChunks < DEEP_LINK_MAX_CHUNKS) {
             this.deepLinkChunks += 1;
             this.loadMore();
         }
