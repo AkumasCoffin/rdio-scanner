@@ -15,4 +15,4 @@
 
 package main
 
-const Version = "6.14.6-beta.6"
+const Version = "6.14.6-beta.7"
