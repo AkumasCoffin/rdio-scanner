@@ -203,7 +203,8 @@
 }
 
 // Labels wrap onto extra lines instead of being clipped, so a row grows to
-// fit its longest label.
+// fit its longest label. Narrow screens only: from 720px up every button is
+// the same height again, see below.
 .rdio-button {
   width: calc(25% - 4px);
   height: auto;
@@ -256,6 +257,11 @@
 @media (min-width: 720px) {
   .rdio-button {
     width: calc(20% - 4px);
+    // Fixed, or one long label makes its whole row several lines tall.
+    height: 40px;
+    padding: 2px 8px;
+    overflow-wrap: normal;
+    hyphens: manual;
   }
 
   .fieldset .rdio-button-mini {

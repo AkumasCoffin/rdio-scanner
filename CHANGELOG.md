@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### In 6.14.6-beta.7
+
+- **Talkgroup buttons are one height again on wide screens.** The change in
+  beta.5 that lets a long label wrap on phones applied everywhere, so on a
+  desktop one long name made its whole row several lines tall.
+
 ### In 6.14.6-beta.6
 
 - **Patched calls play if any of their talkgroups is enabled.** A patched
