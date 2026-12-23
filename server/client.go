@@ -21,6 +21,7 @@ import (
 	"log"
 	"net/http"
 	"path"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,6 +52,37 @@ type Client struct {
 	// full. Reported once on disconnect — never logged from the emit path,
 	// which runs under Clients.mutex.
 	dropped atomic.Uint64
+	// sent remembers the calls this client was recently sent live, so a call
+	// that turns out to be patched can go to the listeners it missed and to
+	// nobody twice. See Clients.EmitMissedCall.
+	sent recentCalls
+}
+
+// recentCallsSize only has to outlast the gap between the copies of one
+// patched transmission, which is seconds.
+const recentCallsSize = 512
+
+// recentCalls is a fixed-size memory of call ids, oldest forgotten first.
+type recentCalls struct {
+	ids   [recentCallsSize]uint
+	next  int
+	mutex sync.Mutex
+}
+
+func (recent *recentCalls) add(id uint) {
+	recent.mutex.Lock()
+	defer recent.mutex.Unlock()
+
+	recent.ids[recent.next] = id
+	recent.next = (recent.next + 1) % recentCallsSize
+}
+
+func (recent *recentCalls) has(id uint) bool {
+	recent.mutex.Lock()
+	defer recent.mutex.Unlock()
+
+	// Zero marks an unused slot; no stored call has it.
+	return id != 0 && slices.Contains(recent.ids[:], id)
 }
 
 // enqueue hands a message to this client's writer goroutine. It NEVER blocks:
@@ -354,6 +386,9 @@ func (client *Client) SendListenersCount(count int) {
 type Clients struct {
 	Map   map[*Client]bool
 	mutex sync.RWMutex
+	// emitted remembers the calls that have gone out live, which tells a call
+	// a listener missed from one the Delayer has yet to send.
+	emitted recentCalls
 }
 
 func NewClients() *Clients {
@@ -468,6 +503,53 @@ func (clients *Clients) CountListeners() int {
 }
 
 func (clients *Clients) EmitCall(call *Call, restricted bool) (recipients int) {
+	if id, ok := callIdAsUint(call.Id); ok {
+		clients.emitted.add(id)
+	}
+
+	return clients.emitCall(call, restricted, nil)
+}
+
+// HasMissedCall says whether any listener holds a talkgroup this call is now
+// known to have been received on, without having been sent the call.
+//
+// The first copy of a patched transmission goes out the moment it lands,
+// naming only its own talkgroup, so whoever holds just one of the others is
+// passed over. False for a call that has not gone out at all: the Delayer is
+// still holding it, and will send it with its full list when the hold ends.
+func (clients *Clients) HasMissedCall(call *Call, restricted bool) bool {
+	id, ok := callIdAsUint(call.Id)
+	if !ok || !clients.emitted.has(id) {
+		return false
+	}
+
+	clients.mutex.RLock()
+	defer clients.mutex.RUnlock()
+
+	for c := range clients.Map {
+		if (!restricted || c.Access.HasAccess(call)) && c.Livefeed.IsEnabled(call) && !c.sent.has(id) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// EmitMissedCall sends a call to only those listeners HasMissedCall is about.
+func (clients *Clients) EmitMissedCall(call *Call, restricted bool) (recipients int) {
+	id, ok := callIdAsUint(call.Id)
+	if !ok {
+		return 0
+	}
+
+	return clients.emitCall(call, restricted, func(c *Client) bool {
+		return !c.sent.has(id)
+	})
+}
+
+// emitCall sends a call to every listener who may hear it and has one of its
+// talkgroups enabled, narrowed by only when that is given.
+func (clients *Clients) emitCall(call *Call, restricted bool, only func(*Client) bool) (recipients int) {
 	var dispatch *PluginDispatch
 
 	// Collect the recipients under the lock, then release it before anything
@@ -480,7 +562,7 @@ func (clients *Clients) EmitCall(call *Call, restricted bool) (recipients int) {
 	candidates := make([]*Client, 0, len(clients.Map))
 
 	for c := range clients.Map {
-		if (!restricted || c.Access.HasAccess(call)) && c.Livefeed.IsEnabled(call) {
+		if (!restricted || c.Access.HasAccess(call)) && c.Livefeed.IsEnabled(call) && (only == nil || only(c)) {
 			candidates = append(candidates, c)
 
 			if dispatch == nil && c.Controller != nil {
@@ -507,12 +589,16 @@ func (clients *Clients) EmitCall(call *Call, restricted bool) (recipients int) {
 		shared = pluginCallValue(call, false)
 	}
 
+	id, identified := callIdAsUint(call.Id)
+
 	for _, c := range candidates {
 		if filtering && !dispatch.ShouldEmit(call, c, budget, shared) {
 			continue
 		}
 
-		c.enqueue(&Message{Command: MessageCommandCall, Payload: call})
+		if c.enqueue(&Message{Command: MessageCommandCall, Payload: call}) && identified {
+			c.sent.add(id)
+		}
 		recipients++
 	}
 

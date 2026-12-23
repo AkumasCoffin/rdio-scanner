@@ -2237,9 +2237,10 @@ export class RdioScannerService implements OnDestroy {
         }
         // Re-check the livefeedMap: the talkgroup may have been avoided or
         // a category toggled off while the transcript was pending. The
-        // livefeedMode check alone misses these cases.
-        if (this.livefeedMap[call.system]?.[call.talkgroup]?.active === false) {
-            console.debug('enqueuePending: dropping held call; talkgroup no longer active',
+        // livefeedMode check alone misses these cases. A patched call stays
+        // wanted while any of the talkgroups it was received on is enabled.
+        if (this.livefeedMap[call.system]?.[call.talkgroup]?.active === false && !this.isCallActive(call)) {
+            console.debug('enqueuePending: dropping held call; no talkgroup of it is active',
                 { id: call.id, system: call.system, talkgroup: call.talkgroup });
             return;
         }
@@ -2691,22 +2692,16 @@ export class RdioScannerService implements OnDestroy {
         events.forEach((event) => document.body.addEventListener(event, bootstrap));
     }
 
-    private cleanQueue(): void {
-        const isActive = (call: RdioScannerCall) => {
-            const lfm = (sys: number, tg: number): boolean => this.livefeedMap && this.livefeedMap[sys] && this.livefeedMap[sys][tg]?.active;
-            let active = lfm(call.system, call.talkgroup);
-            if (!active && Array.isArray(call.patches)) {
-                for (let i = 0; i < call.patches.length; i++) {
-                    active = lfm(call.system, call.patches[i]);
-                    if (active) {
-                        break;
-                    }
-                }
-            }
-            return active;
-        };
+    // isCallActive says whether the listener has any talkgroup of this call
+    // enabled: its own, or one it was patched to.
+    private isCallActive(call: RdioScannerCall): boolean {
+        const talkgroups = [call.talkgroup, ...(Array.isArray(call.patches) ? call.patches : [])];
 
-        this.callQueue = this.callQueue.filter((call: RdioScannerCall) => isActive(call));
+        return talkgroups.some((tg) => !!this.livefeedMap[call.system]?.[tg]?.active);
+    }
+
+    private cleanQueue(): void {
+        this.callQueue = this.callQueue.filter((call: RdioScannerCall) => this.isCallActive(call));
 
         // Also drop any pending-transcript holds whose talkgroup is no
         // longer active. Their timers would otherwise keep polling for up
@@ -2714,7 +2709,7 @@ export class RdioScannerService implements OnDestroy {
         // wants it. Filtering in-place preserves arrival order for the
         // entries we keep.
         this.pendingTranscriptCalls = this.pendingTranscriptCalls.filter((entry) => {
-            if (isActive(entry.call)) return true;
+            if (this.isCallActive(entry.call)) return true;
             clearInterval(entry.fetchTimer);
             clearTimeout(entry.timeoutTimer);
             return false;
@@ -2723,7 +2718,7 @@ export class RdioScannerService implements OnDestroy {
         // waiting on it.
         this.drainPendingHead();
 
-        if (this.call && !isActive(this.call)) {
+        if (this.call && !this.isCallActive(this.call)) {
             this.skip();
         }
     }

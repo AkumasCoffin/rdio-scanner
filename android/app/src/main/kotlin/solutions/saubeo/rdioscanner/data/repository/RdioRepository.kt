@@ -411,8 +411,18 @@ class RdioRepository(
         _avoided.value = emptySet()
     }
 
-    fun isAvoided(system: Int, talkgroup: Int): Boolean =
-        (system to talkgroup) in _avoided.value
+    /**
+     * Whether any talkgroup this call was received on, its own or one it was
+     * patched to, is enabled and not avoided. A talkgroup with no saved entry
+     * counts as enabled, as in [buildFullLivefeedMap].
+     */
+    suspend fun isWanted(call: CallDto): Boolean {
+        val selected = settings.selection.first()[call.system].orEmpty()
+        val avoided = _avoided.value
+        return (call.patches + call.talkgroup).any { tg ->
+            selected[tg] != false && (call.system to tg) !in avoided
+        }
+    }
 
     fun requestCall(id: Long, flag: String? = null) {
         client.requestCall(id, flag)
@@ -469,6 +479,6 @@ sealed interface HoldState {
     fun allows(call: CallDto): Boolean = when (this) {
         None -> true
         is System -> call.system == id
-        is Talkgroup -> call.system == system && call.talkgroup == id
+        is Talkgroup -> call.system == system && (call.talkgroup == id || id in call.patches)
     }
 }

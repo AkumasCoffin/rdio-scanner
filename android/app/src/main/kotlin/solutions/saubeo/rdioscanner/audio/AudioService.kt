@@ -121,8 +121,8 @@ class AudioService : MediaSessionService() {
                     Log.d(TAG, "pipeJob: dropping CAL id=${call.id} — hold filter")
                     return@onEach
                 }
-                if (repo.isAvoided(call.system, call.talkgroup)) {
-                    Log.d(TAG, "pipeJob: dropping CAL id=${call.id} — avoided sys=${call.system} tg=${call.talkgroup}")
+                if (!repo.isWanted(call)) {
+                    Log.d(TAG, "pipeJob: dropping CAL id=${call.id} — avoided or disabled sys=${call.system} tg=${call.talkgroup} patches=${call.patches}")
                     return@onEach
                 }
                 if (!repo.livefeedEnabled.value) {

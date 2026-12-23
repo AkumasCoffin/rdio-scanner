@@ -251,6 +251,64 @@ func (controller *Controller) EmitPatchUpdateToClients(id uint) {
 	}
 }
 
+// dispatchToClients sends one entry of the client emit queue. Called only by
+// that queue's dispatcher, which is what keeps every listener's order the same.
+func (controller *Controller) dispatchToClients(call *Call) {
+	// A correction to a call already sent, not a call to play: no
+	// audio, no plugin fields, no emit filtering — just the record as
+	// it now stands, put on the displays already showing it. Whoever
+	// was not sent the call, and now should be, gets the call itself.
+	if call.patchUpdate {
+		controller.Clients.EmitPatchUpdate(call, controller.Accesses.IsRestricted())
+		controller.emitMissedCall(call)
+		return
+	}
+
+	// Fill in plugin-contributed fields on the way out, so a value a
+	// plugin has already computed reaches the live feed — and Android,
+	// which reads those fields inline off the call payload.
+	controller.ApplyPluginFields(call)
+
+	// Shape the payload once, here, rather than once per listener: the
+	// JSON of a call is the same for everyone receiving it.
+	controller.PluginDispatch.FilterCallPayload(call)
+
+	recipients := controller.Clients.EmitCall(call, controller.Accesses.IsRestricted())
+
+	controller.PluginDispatch.NotifyEmitted(call, recipients)
+}
+
+// emitMissedCall sends a call that has just turned out to be patched to the
+// listeners who hold one of its talkgroups but not the one it first arrived
+// on. They were passed over when it went out, and the correction alone is
+// about a call they do not have.
+//
+// Runs on the client emit dispatcher. The audio is only read when somebody is
+// actually missing the call. call.emitted is not raised again: it reports a
+// call going out, and this one already has.
+func (controller *Controller) emitMissedCall(update *Call) {
+	restricted := controller.Accesses.IsRestricted()
+
+	if !controller.Clients.HasMissedCall(update, restricted) {
+		return
+	}
+
+	id, ok := callIdAsUint(update.Id)
+	if !ok {
+		return
+	}
+
+	call, err := controller.Calls.GetCall(id, controller.Database)
+	if err != nil {
+		controller.Logs.LogEvent(LogLevelError, fmt.Sprintf("controller.emitmissedcall: %v", err))
+		return
+	}
+
+	controller.ApplyPluginFields(call)
+	controller.PluginDispatch.FilterCallPayload(call)
+	controller.Clients.EmitMissedCall(call, restricted)
+}
+
 // patchDownstreamGrace is how long a patched call waits for its siblings on
 // top of its patch's own delay.
 //
@@ -1369,26 +1427,7 @@ func (controller *Controller) Start() error {
 	// into the channel buffer with no consumer.
 	go func() {
 		for call := range controller.clientEmitQueue {
-			// A correction to a call already sent, not a call to play: no
-			// audio, no plugin fields, no emit filtering — just the record as
-			// it now stands, put on the displays already showing it.
-			if call.patchUpdate {
-				controller.Clients.EmitPatchUpdate(call, controller.Accesses.IsRestricted())
-				continue
-			}
-
-			// Fill in plugin-contributed fields on the way out, so a value a
-			// plugin has already computed reaches the live feed — and Android,
-			// which reads those fields inline off the call payload.
-			controller.ApplyPluginFields(call)
-
-			// Shape the payload once, here, rather than once per listener: the
-			// JSON of a call is the same for everyone receiving it.
-			controller.PluginDispatch.FilterCallPayload(call)
-
-			recipients := controller.Clients.EmitCall(call, controller.Accesses.IsRestricted())
-
-			controller.PluginDispatch.NotifyEmitted(call, recipients)
+			controller.dispatchToClients(call)
 		}
 	}()
 	go func() {

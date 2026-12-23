@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### In 6.14.6-beta.6
+
+- **Patched calls play if any of their talkgroups is enabled.** A patched
+  transmission went out when its first copy arrived, naming only that copy's
+  talkgroup. Listeners with that talkgroup off and a patched one on were
+  passed over, and when the other copies landed they were sent a correction
+  to a call they did not have. They are now sent the call itself, once. The
+  webapp's wait-for-transcript hold, and avoid and hold in the Android app,
+  also looked only at the main talkgroup, and now count the patched ones.
+
 ### In 6.14.6-beta.5
 
 - **Talkgroup selection fits a phone screen.** The preset buttons (ADD,

@@ -97,6 +97,14 @@ func (livefeed *Livefeed) IsEnabled(call *Call) bool {
 						return true
 					}
 				}
+			case []any:
+				// What a call read back from the database carries: its list is
+				// decoded from JSON, so the ids are not uints.
+				for _, f := range v {
+					if p, ok := jsonUint(f); ok && livefeed.Matrix[call.System][p] {
+						return true
+					}
+				}
 			}
 		}
 	}
